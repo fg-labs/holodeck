@@ -80,6 +80,7 @@ Holodeck is a single-crate project with a binary (`holodeck`) and library (`holo
 | `commands/simulate.rs` | Simulation pipeline: load ref/VCF/BED, build haplotypes, sample fragments, generate reads |
 | `commands/mutate.rs` | Random VCF generation with configurable rates and ploidy |
 | `commands/eval.rs` | Alignment accuracy evaluation from encoded read names |
+| `commands/eval_meth.rs` | Methylation-caller evaluation against the cpg-truth bedGraph |
 | `commands/common.rs` | Shared CLI option groups |
 | `haplotype.rs` | Sparse haplotype variant overlay (reference + COITree) |
 | `fragment.rs` | Fragment extraction, reverse complement, adapter padding |

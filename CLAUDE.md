@@ -21,6 +21,7 @@ Holodeck is a single-crate Rust project with a binary (`holodeck`) and library (
 - **mutate** -- Generate a random VCF from a reference. Independent of simulator.
 - **methylate** -- Annotate a VCF with per-CpG methylation truth (MT/MB FORMAT fields) for downstream `simulate --vcf` consumption.
 - **eval** -- Evaluate alignment accuracy by comparing truth vs mapped positions.
+- **eval-meth** -- Evaluate a methylation caller's per-CpG calls against the cpg-truth bedGraph.
 
 ### Module Overview
 
@@ -30,6 +31,7 @@ Holodeck is a single-crate Rust project with a binary (`holodeck`) and library (
 | `commands/mutate.rs` | Random VCF generation with SNP/indel/MNP rates and ploidy overrides |
 | `commands/methylate.rs` | Annotate a VCF with per-CpG MT/MB methylation truth |
 | `commands/eval.rs` | Alignment accuracy evaluation from encoded read names |
+| `commands/eval_meth.rs` | Methylation-caller evaluation against the cpg-truth bedGraph |
 | `commands/common.rs` | Shared CLI option groups (reference, output, VCF, BED, seed) |
 | `bed.rs` | BED file loading with `coitrees` for overlap queries |
 | `vcf/mod.rs` | VCF reading with noodles, sample selection |
