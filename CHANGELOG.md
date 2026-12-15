@@ -11,8 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `simulate --read-length` accepts two values to give R1 and R2 different lengths (e.g. `--read-length 150 100`); a single value still sets both. Each read's error-rate ramp spans its own length, the number of pairs simulated for `--coverage` accounts for both lengths, and the golden BAM soft-clips each mate's own adapter run. Two values are rejected with `--single-end`. A single value, or two equal values, produces the same output and seed as before.
 
+### Changed
+
+- In the library, `CpgTruthTally::record_mate` is replaced by
+  `record_fragment`, which takes the whole fragment and the contig's
+  haplotypes.
+
 ### Fixed
 
+- `simulate --cpg-truth-bedgraph` now matches the golden BAM's `YM:Z` calls
+  at every CpG, except for a read that starts inside a multi-base alternate
+  allele (an insertion or a multi-base substitution), where the golden BAM's
+  CIGAR aligns that read's first base to the variant's first reference
+  position. It counts each fragment once per CpG where both mates cover it
+  (it counted twice) and counts a bottom-strand read that starts on a CpG's
+  G (it skipped it). MethylDackel on the golden BAM matches the truth at
+  every CpG with no sequencing errors, full conversion and no variant at a
+  CpG. The truth bedGraph for a given `--seed` changes accordingly; reads and
+  the golden BAM do not.
 - `methylate --vcf` no longer slows down in proportion to the number of
   variants on a contig. Each CpG's variant lookup scanned every variant on the
   contig; it now takes constant time, so run time is close to that of

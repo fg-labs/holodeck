@@ -13,8 +13,8 @@
 mod helpers;
 
 use helpers::{
-    TestEnv, VcfVariant, methylate_to_vcf, methylate_to_vcf_with_variants, read_bam_records,
-    read_gzipped, run_simulate,
+    TestEnv, VcfVariant, golden_bam_cpg_calls, methylate_to_vcf, methylate_to_vcf_with_variants,
+    read_bam_records, read_gzipped, run_simulate,
 };
 
 /// Build a 1 kb reference with frequent C's so we can detect conversion.
@@ -1709,24 +1709,44 @@ fn test_cpg_truth_bedgraph_full_methylation_emits_only_methylated_calls() {
     assert!(sites > 0, "expected at least one CpG site in bedGraph");
 }
 
-/// With asymmetric read lengths each mate contributes truth calls over its
-/// own genomic span. Rebuilding per-CpG call counts from the golden BAM
-/// (`YM:Z` CpG calls placed on the reference via POS/CIGAR) gives an upper
-/// bound for every bedGraph site: the tally never counts a call its reads do
-/// not carry, but does skip a few bottom-strand calls on a mate's first
-/// aligned base. Tallying a mate over the wrong length or the wrong end of
-/// the fragment breaks either the per-site bound or the near-equal totals.
-#[test]
-fn test_cpg_truth_bedgraph_tallies_each_mate_over_its_own_read_length() {
-    use noodles::sam::alignment::record::cigar::op::Kind;
-    use std::collections::HashMap;
+/// Per-CpG calls from a cpg-truth bedGraph: CpG start (top-strand C,
+/// 0-based) to `(methylated, unmethylated)` calls.
+fn bedgraph_cpg_calls(bedgraph: &std::path::Path) -> std::collections::HashMap<u32, (u32, u32)> {
+    std::fs::read_to_string(bedgraph)
+        .expect("bedGraph must exist")
+        .lines()
+        .skip(1)
+        .map(|row| {
+            let fields: Vec<&str> = row.split('\t').collect();
+            (fields[1].parse().unwrap(), (fields[4].parse().unwrap(), fields[5].parse().unwrap()))
+        })
+        .collect()
+}
 
+/// Simulate em-seq reads at about half methylation with perfect chemistry
+/// over the cytosine-rich reference carrying `variants`, and return the
+/// per-CpG calls from the cpg-truth bedGraph and from the golden BAM.
+/// `read_layout` follows `--read-length`: one or two lengths, optionally
+/// followed by `--single-end`.
+#[expect(clippy::type_complexity, reason = "two parallel per-CpG maps")]
+fn cpg_truth_and_golden_calls(
+    read_layout: &[&str],
+    fragment_mean: &str,
+    variants: &[VcfVariant<'_>],
+) -> (std::collections::HashMap<u32, (u32, u32)>, std::collections::HashMap<u32, (u32, u32)>) {
     let env = cytosine_rich_env();
     let out = env.output_prefix();
     let bg = env.dir.path().join("truth.bedGraph");
-    let vcf = methylate_to_vcf(&env, &env.fasta_path, 1.0, 42, "meth.vcf.gz");
-
-    let (ok, _, stderr) = run_simulate(&[
+    let variants_vcf = env.write_vcf("sample1", &[("chr1", 1000)], variants);
+    let vcf = methylate_to_vcf_with_variants(
+        &env,
+        &env.fasta_path,
+        Some(&variants_vcf),
+        0.5,
+        42,
+        "meth.vcf.gz",
+    );
+    let mut args = vec![
         "simulate",
         "-r",
         env.fasta_path.to_str().unwrap(),
@@ -1737,10 +1757,11 @@ fn test_cpg_truth_bedgraph_tallies_each_mate_over_its_own_read_length() {
         "--coverage",
         "10",
         "--read-length",
-        "30",
-        "90",
+    ];
+    args.extend_from_slice(read_layout);
+    args.extend_from_slice(&[
         "--fragment-mean",
-        "200",
+        fragment_mean,
         "--fragment-stddev",
         "10",
         "--methylation-mode",
@@ -1757,69 +1778,94 @@ fn test_cpg_truth_bedgraph_tallies_each_mate_over_its_own_read_length() {
         "--threads",
         "1",
     ]);
+    let (ok, _, stderr) = run_simulate(&args);
     assert!(ok, "simulate failed: {stderr}");
+    (bedgraph_cpg_calls(&bg), golden_bam_cpg_calls(&out.with_extension("golden.bam")))
+}
 
-    // bedGraph: CpG start (top-strand C, 0-based) -> total calls.
-    let body = std::fs::read_to_string(&bg).expect("bedGraph must exist");
-    let bedgraph_calls: HashMap<u32, u32> = body
-        .lines()
-        .skip(1)
-        .map(|row| {
-            let fields: Vec<&str> = row.split('\t').collect();
-            let total = fields[4].parse::<u32>().unwrap() + fields[5].parse::<u32>().unwrap();
-            (fields[1].parse().unwrap(), total)
-        })
-        .collect();
+/// Assert the bedGraph and the golden BAM agree at every CpG, with both
+/// methylated and unmethylated calls present.
+fn assert_truth_matches_golden(
+    bedgraph: &std::collections::HashMap<u32, (u32, u32)>,
+    bam: &std::collections::HashMap<u32, (u32, u32)>,
+) {
+    assert!(bam.values().any(|c| c.0 > 0), "expected methylated calls in the golden BAM");
+    assert!(bam.values().any(|c| c.1 > 0), "expected unmethylated calls in the golden BAM");
+    assert_eq!(bedgraph, bam, "bedGraph calls must match the golden BAM at every CpG");
+}
 
-    // Golden BAM: place each YM CpG call on the reference. A bottom-strand
-    // (XG:GA) call sits on the CpG's G, one base right of the site start.
-    let ym_tag = DataTag::new(b'Y', b'M');
-    let xg_tag = DataTag::new(b'X', b'G');
-    let mut bam_calls: HashMap<u32, u32> = HashMap::new();
-    for rec in read_bam_records(&out.with_extension("golden.bam")) {
-        let DataValue::String(ym) = rec.data().get(&ym_tag).expect("YM:Z must be present") else {
-            panic!("YM must be String");
-        };
-        let DataValue::String(xg) = rec.data().get(&xg_tag).expect("XG:Z must be present") else {
-            panic!("XG must be String");
-        };
-        let ym: &[u8] = ym.as_ref();
-        let site_offset = u32::from(<_ as AsRef<[u8]>>::as_ref(xg) == b"GA");
-        let mut ref_pos = u32::try_from(usize::from(rec.alignment_start().unwrap()) - 1).unwrap();
-        let mut read_pos = 0usize;
-        for op in rec.cigar().as_ref() {
-            let len = op.len();
-            match op.kind() {
-                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
-                    for i in 0..len {
-                        if matches!(ym[read_pos + i], b'Z' | b'z') {
-                            let site = ref_pos + u32::try_from(i).unwrap() - site_offset;
-                            *bam_calls.entry(site).or_default() += 1;
-                        }
-                    }
-                    ref_pos += u32::try_from(len).unwrap();
-                    read_pos += len;
-                }
-                Kind::Insertion | Kind::SoftClip => read_pos += len,
-                Kind::Deletion | Kind::Skip => ref_pos += u32::try_from(len).unwrap(),
-                Kind::HardClip | Kind::Pad => {}
-            }
-        }
-    }
+/// With asymmetric read lengths each mate contributes truth calls over its
+/// own genomic span, so the bedGraph matches the golden BAM's `YM:Z` CpG
+/// calls at every site. Tallying a mate over the wrong length or the wrong
+/// end of the fragment breaks the match.
+#[test]
+fn test_cpg_truth_bedgraph_tallies_each_mate_over_its_own_read_length() {
+    // 30 + 90 bases of a ~200-base fragment: the mates never overlap.
+    let (bedgraph, bam) = cpg_truth_and_golden_calls(&["30", "90"], "200", &[]);
+    assert_truth_matches_golden(&bedgraph, &bam);
+}
 
-    for (site, &n) in &bedgraph_calls {
-        let bam_n = bam_calls.get(site).copied().unwrap_or(0);
-        assert!(n <= bam_n, "site {site}: bedGraph has {n} calls but the golden BAM has {bam_n}");
-    }
-    let bedgraph_total: u32 = bedgraph_calls.values().sum();
-    let bam_total: u32 = bam_calls.values().sum();
-    assert!(bam_total > 0, "expected CpG calls in the golden BAM");
-    let ratio = f64::from(bedgraph_total) / f64::from(bam_total);
-    assert!(
-        ratio >= 0.95,
-        "bedGraph calls ({bedgraph_total}) should nearly match golden BAM YM CpG calls \
-         ({bam_total}); ratio {ratio:.3}"
-    );
+/// With single-end reads each fragment has one mate, so the bedGraph matches
+/// the golden BAM with no second mate counted.
+#[test]
+fn test_cpg_truth_bedgraph_single_end_matches_golden_bam() {
+    // 50 bases of a ~200-base fragment, so a phantom second mate would add
+    // calls from the fragment's other end.
+    let (bedgraph, bam) = cpg_truth_and_golden_calls(&["50", "--single-end"], "200", &[]);
+    assert_truth_matches_golden(&bedgraph, &bam);
+}
+
+/// Where a pair's mates overlap, the bedGraph counts each CpG in the overlap
+/// once per fragment, matching the golden BAM's calls deduplicated by
+/// fragment.
+#[test]
+fn test_cpg_truth_bedgraph_counts_overlapping_mates_once() {
+    // 2 x 90 bases of a ~120-base fragment: the mates overlap by ~60 bases.
+    let (bedgraph, bam) = cpg_truth_and_golden_calls(&["90"], "120", &[]);
+    assert_truth_matches_golden(&bedgraph, &bam);
+}
+
+/// Variants at CpGs change the calls the same way in the bedGraph and the
+/// golden BAM.
+#[test]
+fn test_cpg_truth_bedgraph_matches_golden_bam_with_variants() {
+    // CpGs sit at 0-based 4k+1 (C) and 4k+2 (G) in "ACGT" repeated.
+    let variants = [
+        // C>T at the C of the CpG at 41, on one haplotype.
+        VcfVariant {
+            chrom: "chr1",
+            pos_1based: 42,
+            ref_allele: "C",
+            alt_alleles: &["T"],
+            gt: "0|1",
+        },
+        // G>A at the G of the CpG at 81, on both.
+        VcfVariant {
+            chrom: "chr1",
+            pos_1based: 83,
+            ref_allele: "G",
+            alt_alleles: &["A"],
+            gt: "1|1",
+        },
+        // An insertion between the C and G of the CpG at 121.
+        VcfVariant {
+            chrom: "chr1",
+            pos_1based: 122,
+            ref_allele: "C",
+            alt_alleles: &["CTT"],
+            gt: "1|0",
+        },
+        // A deletion of the C of the CpG at 161 (anchored at the A before it).
+        VcfVariant {
+            chrom: "chr1",
+            pos_1based: 161,
+            ref_allele: "AC",
+            alt_alleles: &["A"],
+            gt: "1|1",
+        },
+    ];
+    let (bedgraph, bam) = cpg_truth_and_golden_calls(&["90"], "120", &variants);
+    assert_truth_matches_golden(&bedgraph, &bam);
 }
 
 #[test]

@@ -129,13 +129,23 @@ pub fn mate_ref_positions(
     read_length: usize,
     is_negative_strand: bool,
 ) -> &[u32] {
-    let frag_len = fragment.ref_positions.len();
-    let genomic = frag_len.min(read_length);
-    if is_negative_strand {
-        &fragment.ref_positions[frag_len - genomic..]
-    } else {
-        &fragment.ref_positions[..genomic]
-    }
+    &fragment.ref_positions
+        [mate_genomic_range(fragment.ref_positions.len(), read_length, is_negative_strand)]
+}
+
+/// The range of fragment indices (into its bases and `ref_positions`) that
+/// hold the genomic (non-adapter) bases of a mate of `read_length` bases, for
+/// a fragment of `fragment_len` bases: the leftmost
+/// `min(read_length, fragment_len)` for a positive-strand mate, the rightmost
+/// for a negative-strand one.
+#[must_use]
+pub fn mate_genomic_range(
+    fragment_len: usize,
+    read_length: usize,
+    is_negative_strand: bool,
+) -> std::ops::Range<usize> {
+    let genomic = fragment_len.min(read_length);
+    if is_negative_strand { fragment_len - genomic..fragment_len } else { 0..genomic }
 }
 
 /// Build one mate (R1 or R2) from already-extracted bases.
