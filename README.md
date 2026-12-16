@@ -158,7 +158,7 @@ Real references contain a mix of `A`/`C`/`G`/`T`, large stretches of `N` (assemb
 
 ### Golden BAM
 
-Pass `--golden-bam` to write a perfect-truth BAM alongside the FASTQ output. Every record carries the alignment the simulator generated it from — contig, position, strand, CIGAR — at MAPQ 60, in unsorted (generation) order. Sort downstream if a coordinate-sorted BAM is needed.
+Pass `--golden-bam` to write a perfect-truth BAM alongside the FASTQ output. Every aligned record carries the alignment the simulator generated it from — contig, position, strand, CIGAR — at MAPQ 60, in unsorted (generation) order. Sort downstream if a coordinate-sorted BAM is needed. A read that starts inside an insertion begins with an `I` for its inserted bases and is placed at the first base after the insertion. A read that lies entirely inside an insertion has no base to align: it is written unmapped (no CIGAR or `XM`/`YM`/`NM`/`MD`, MAPQ 0) and placed at its mate, or left unplaced when its mate is unaligned too or it is single-end, and the pair is not marked proper.
 
 The same truth coordinates are also encoded in the FASTQ read names (see [Read Name Format](#read-name-format)), so the golden BAM is optional for evaluation. It exists to plug holodeck output directly into BAM-consuming tooling (samtools, IGV, methylation extractors) without re-aligning.
 
@@ -317,7 +317,7 @@ holodeck simulate \
   --output sim
 ```
 
-When `--cpg-truth-bedgraph <PATH>` is set on `simulate`, holodeck writes a per-CpG ground-truth methylation tally in MethylDackel's `extract` CpG bedGraph format (`chrom  start  end  rate(0–100)  n_methylated  n_unmethylated`, with a `track` header line). For every reference CpG covered by at least one simulated read, it counts how many simulated fragments called the site as methylated vs unmethylated according to the simulator's per-haplotype, per-strand methylation bitmap. A fragment whose two mates both cover a CpG is counted once there, as MethylDackel counts it when the mates agree, so the truth makes the same calls at every CpG as the golden BAM's `YM:Z` (except for a read that starts inside a multi-base alternate allele, an insertion or a multi-base substitution, where the golden BAM's CIGAR aligns the read's first base to the variant's first reference position). Sites are emitted in genomic order. Each row is one base wide, at the CpG's top-strand C; MethylDackel's `--mergeContext` rows span both bases of the CpG, so match its calls (from real or simulated BAMs) to the truth by CpG start.
+When `--cpg-truth-bedgraph <PATH>` is set on `simulate`, holodeck writes a per-CpG ground-truth methylation tally in MethylDackel's `extract` CpG bedGraph format (`chrom  start  end  rate(0–100)  n_methylated  n_unmethylated`, with a `track` header line). For every reference CpG covered by at least one simulated read, it counts how many simulated fragments called the site as methylated vs unmethylated according to the simulator's per-haplotype, per-strand methylation bitmap. A fragment whose two mates both cover a CpG is counted once there, as MethylDackel counts it when the mates agree, so the truth makes the same calls at every CpG as the golden BAM's `YM:Z`. Sites are emitted in genomic order. Each row is one base wide, at the CpG's top-strand C; MethylDackel's `--mergeContext` rows span both bases of the CpG, so match its calls (from real or simulated BAMs) to the truth by CpG start.
 
 #### Interpreting the methylation-simulated golden BAM
 
@@ -394,7 +394,7 @@ For a zero-error simulation (`--max-error-rate 0`), `XM == YM` byte-for-byte und
 Two correctness checks that fall out of running existing tools on the perfect-truth golden BAM. **Both are em-seq only** — Bismark and MethylDackel re-derive methylation calls from `SEQ` vs reference using bisulfite formulas, so they will return inverted calls on a TAPS BAM regardless of what `XM:Z` says. For TAPS, validate against `--cpg-truth-bedgraph` directly using `XM`/`YM` (which are biology-faithful in both modes) or via a TAPS-aware extractor.
 
 1. **Bismark methylation extractor on the em-seq golden BAM ≈ truth bedGraph.** Run `bismark_methylation_extractor --comprehensive --bedGraph` against the golden BAM. Its bedGraph reports each strand's cytosine on its own row, so a CpG's C and G rows should sum to `--cpg-truth-bedgraph`'s counts (not checked by holodeck's tests). With errors, the divergence is bounded by the rate at which the error model corrupts CpG cytosines.
-2. **MethylDackel extract on the em-seq golden BAM ≈ truth bedGraph.** `MethylDackel extract --mergeContext` reads `XG:Z` and emits a per-CpG bedGraph whose counts equal `--cpg-truth-bedgraph`'s at every CpG with no sequencing errors, full conversion and no variant at a CpG (its rows span both bases of the CpG; the truth's span the C). At a variant the truth follows the golden BAM's `YM:Z`, which can differ from what MethylDackel reads off the bases.
+2. **MethylDackel extract on the em-seq golden BAM ≈ truth bedGraph.** `MethylDackel extract --mergeContext` reads `XG:Z` and emits a per-CpG bedGraph whose counts equal `--cpg-truth-bedgraph`'s at every CpG with no sequencing errors, full conversion and no variant at a CpG (its rows span both bases of the CpG; the truth's span the C). Run it with `--keepSingleton --keepDiscordant`: by default MethylDackel skips the aligned mate of a read that lies entirely inside an insertion (the pair is not proper), while the truth counts it. At a variant the truth follows the golden BAM's `YM:Z`, which can differ from what MethylDackel reads off the bases.
 
 Note: `samtools calmd` is **not** a valid validator for the methylation-tagged golden BAM. It recomputes standard `NM`/`MD` from the unconverted reference and does not preserve the suppression of `C→T` (top) and `G→A` (bottom) events, so running it against a correctly-tagged record will produce spurious diffs.
 
@@ -483,7 +483,7 @@ Example:
 @holodeck::42::600::chr1::10000F::10450R::0::2::1
 ```
 
-Fields: read number, source fragment length (bp), contig, R1 position (1-based) + strand (F/R), R2 position + strand, haplotype index, R1 errors, R2 errors.
+Fields: read number, source fragment length (bp), contig, R1 position (1-based) + strand (F/R), R2 position + strand, haplotype index, R1 errors, R2 errors. A position is the read's first aligned reference base; a read that lies entirely inside an insertion has none and records the insertion's anchor base instead.
 
 `FRAG_LEN` is the length of the originating template. When it is smaller than a read's length, the remainder of that read (its length minus `FRAG_LEN` bases) is adapter sequence (possibly padded with `N` if the configured adapter is shorter than that remainder). This lets consumers locate the adapter boundary in both PE and SE reads without the golden BAM.
 

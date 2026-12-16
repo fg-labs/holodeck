@@ -116,28 +116,15 @@ fn apply_fragment_chemistry(
     (bases, conversion_failed)
 }
 
-/// Reference positions of the genomic (non-adapter) bases of a mate with
-/// `read_length` bases, in ascending reference order.
-///
-/// A mate covers at most `read_length` bases of the fragment; any remainder
-/// of the read is adapter. Fragment `ref_positions` are always in forward
-/// reference order, so negative-strand mates take from the right end of the
-/// fragment and positive-strand mates from the left.
-#[must_use]
-pub fn mate_ref_positions(
-    fragment: &Fragment,
-    read_length: usize,
-    is_negative_strand: bool,
-) -> &[u32] {
-    &fragment.ref_positions
-        [mate_genomic_range(fragment.ref_positions.len(), read_length, is_negative_strand)]
-}
-
 /// The range of fragment indices (into its bases and `ref_positions`) that
 /// hold the genomic (non-adapter) bases of a mate of `read_length` bases, for
 /// a fragment of `fragment_len` bases: the leftmost
 /// `min(read_length, fragment_len)` for a positive-strand mate, the rightmost
 /// for a negative-strand one.
+///
+/// A mate covers at most `read_length` bases of the fragment; any remainder
+/// of the read is adapter. Fragment `ref_positions` are always in forward
+/// reference order.
 #[must_use]
 pub fn mate_genomic_range(
     fragment_len: usize,
@@ -146,6 +133,33 @@ pub fn mate_genomic_range(
 ) -> std::ops::Range<usize> {
     let genomic = fragment_len.min(read_length);
     if is_negative_strand { fragment_len - genomic..fragment_len } else { 0..genomic }
+}
+
+/// Number of leading bases of a mate that are inserted after an anchor base
+/// the mate does not include: the mate starts inside an insertion.
+///
+/// `range` is the mate's genomic (non-adapter) bases, as indices into the
+/// fragment's `positions` (see [`mate_genomic_range`]). Fragment positions
+/// give an anchor base and the bases inserted after it the same position,
+/// anchor first, so these are the mate's leading bases that share the
+/// position of the fragment base just before the mate. A fragment never
+/// starts inside an insertion, so only a negative-strand mate, taken from
+/// the right end of the fragment, can.
+///
+/// Returns `range.len()` when every base of the mate is inserted: the mate
+/// then has no base to align. The alt bases of a multi-base substitution
+/// share one position too, so a mate starting inside one is counted the same
+/// way, as [`cigar_from_ref_positions`] already aligns those bases as an
+/// insertion.
+///
+/// # Panics
+///
+/// Panics if `range` extends past `positions`.
+fn leading_inserted_bases(positions: &[u32], range: &std::ops::Range<usize>) -> usize {
+    let Some(&before) = range.start.checked_sub(1).and_then(|i| positions.get(i)) else {
+        return 0;
+    };
+    positions[range.clone()].iter().take_while(|&&p| p == before).count()
 }
 
 /// Build one mate (R1 or R2) from already-extracted bases.
@@ -170,14 +184,24 @@ fn build_mate(
     model: &impl ErrorModel,
     rng: &mut impl Rng,
 ) -> MateOutput {
-    let positions = mate_ref_positions(fragment, bases.len(), is_negative_strand);
-    let adapter_bases = bases.len() - positions.len();
+    let range = mate_genomic_range(fragment.ref_positions.len(), bases.len(), is_negative_strand);
+    let inserted = leading_inserted_bases(&fragment.ref_positions, &range);
+    let adapter_bases = bases.len() - range.len();
 
     let (n_errors, qualities) = error_model::apply_errors(model, &mut bases, end, rng);
 
-    let cigar = cigar_from_ref_positions(positions, adapter_bases, is_negative_strand);
+    let cigar = cigar_from_ref_positions(
+        &fragment.ref_positions,
+        range.clone(),
+        adapter_bases,
+        is_negative_strand,
+    );
+    let positions = &fragment.ref_positions[range];
 
-    let ref_pos = positions.first().map_or(0, |&p| p + 1);
+    // The alignment starts at the first base that is not inserted. A mate
+    // made only of inserted bases keeps its anchor's position; its CIGAR has
+    // no aligned base and the golden BAM writes it unmapped.
+    let ref_pos = positions.get(inserted).or(positions.first()).map_or(0, |&p| p + 1);
 
     #[expect(clippy::cast_possible_truncation, reason = "fragment length fits in u32")]
     let fragment_length = fragment.bases.len() as u32;
@@ -377,12 +401,17 @@ pub fn generate_read_pair(
     })
 }
 
-/// Compute a CIGAR from a slice of ascending reference positions, plus
+/// Compute a mate's CIGAR from its fragment's reference positions, plus
 /// optional adapter soft-clipping.
 ///
-/// Positions must be in ascending order (forward strand). Consecutive
-/// positions incrementing by 1 produce M ops, same position produces I ops,
-/// and gaps produce D ops.
+/// `fragment_positions` are the fragment's ascending reference positions and
+/// `mate` the indices of the mate's genomic bases among them (see
+/// [`mate_genomic_range`]). Consecutive positions incrementing by 1 produce M
+/// ops, a repeated position produces I ops, and gaps produce D ops. A mate
+/// that starts inside an insertion, after an anchor base it does not
+/// include, begins with an I op for those inserted bases, and its first M is
+/// the first base after them. A mate made only of inserted bases has no M
+/// op: it has no base to align.
 ///
 /// This works for both R1 and R2: BAM CIGARs are always expressed in forward
 /// reference order from the leftmost aligned position, so even negative-strand
@@ -393,12 +422,19 @@ pub fn generate_read_pair(
 /// at the 3' end of the read but sits at the left (5') end of the stored BAM
 /// record after reverse-complementing, so the S op is placed at the *start*
 /// of the CIGAR. For forward-strand reads the S op is placed at the *end*.
+///
+/// # Panics
+///
+/// Panics if `mate` extends past `fragment_positions`.
 #[must_use]
 pub fn cigar_from_ref_positions(
-    positions: &[u32],
+    fragment_positions: &[u32],
+    mate: std::ops::Range<usize>,
     adapter_bases: usize,
     negative_strand: bool,
 ) -> Cigar {
+    let leading_inserted = leading_inserted_bases(fragment_positions, &mate);
+    let positions = &fragment_positions[mate];
     let mut ops: Vec<Op> = Vec::new();
 
     if positions.is_empty() {
@@ -407,11 +443,16 @@ pub fn cigar_from_ref_positions(
         }
         return Cigar::from(ops);
     }
+    if leading_inserted > 0 {
+        ops.push(Op::new(Kind::Insertion, leading_inserted));
+    }
 
-    let mut match_run: usize = 1; // First base is always a match.
+    // The first aligned base is always a match; a read with none has only
+    // its insertion.
+    let mut match_run: usize = usize::from(leading_inserted < positions.len());
     let mut ins_run: usize = 0;
 
-    for i in 1..positions.len() {
+    for i in leading_inserted + 1..positions.len() {
         let prev = positions[i - 1];
         let curr = positions[i];
 
@@ -515,61 +556,122 @@ mod tests {
 
     #[test]
     fn test_cigar_all_match() {
-        let cigar = cigar_from_ref_positions(&[0, 1, 2, 3, 4], 0, false);
+        let cigar = cigar_from_ref_positions(&[0, 1, 2, 3, 4], 0..5, 0, false);
         assert_eq!(cigar_to_string(&cigar), "5M");
     }
 
     #[test]
     fn test_cigar_with_insertion() {
         // Positions 0,1,2,2,2,3,4: two inserted bases at ref pos 2.
-        let cigar = cigar_from_ref_positions(&[0, 1, 2, 2, 2, 3, 4], 0, false);
+        let cigar = cigar_from_ref_positions(&[0, 1, 2, 2, 2, 3, 4], 0..7, 0, false);
         assert_eq!(cigar_to_string(&cigar), "3M2I2M");
     }
 
     #[test]
     fn test_cigar_with_deletion() {
         // Gap from 2 to 5: 2 deleted ref bases.
-        let cigar = cigar_from_ref_positions(&[0, 1, 2, 5, 6], 0, false);
+        let cigar = cigar_from_ref_positions(&[0, 1, 2, 5, 6], 0..5, 0, false);
         assert_eq!(cigar_to_string(&cigar), "3M2D2M");
     }
 
     #[test]
     fn test_cigar_with_adapter_softclip_forward() {
         // Forward-strand: adapter is a trailing soft-clip.
-        let cigar = cigar_from_ref_positions(&[0, 1, 2], 2, false);
+        let cigar = cigar_from_ref_positions(&[0, 1, 2], 0..3, 2, false);
         assert_eq!(cigar_to_string(&cigar), "3M2S");
     }
 
     #[test]
     fn test_cigar_with_adapter_softclip_negative_strand() {
         // Negative-strand: adapter moves to a leading soft-clip after RC.
-        let cigar = cigar_from_ref_positions(&[0, 1, 2], 2, true);
+        let cigar = cigar_from_ref_positions(&[0, 1, 2], 0..3, 2, true);
         assert_eq!(cigar_to_string(&cigar), "2S3M");
     }
 
     #[test]
     fn test_cigar_all_adapter() {
         // All-adapter read: placement doesn't matter, but it still round-trips.
-        let cigar = cigar_from_ref_positions(&[], 5, false);
+        let cigar = cigar_from_ref_positions(&[], 0..0, 5, false);
         assert_eq!(cigar_to_string(&cigar), "5S");
     }
 
     #[test]
     fn test_cigar_with_insertion_and_deletion() {
         // Insertion at pos 2 (two extra bases), then deletion of 2 ref bases.
-        let cigar = cigar_from_ref_positions(&[0, 1, 2, 2, 5, 6], 0, false);
+        let cigar = cigar_from_ref_positions(&[0, 1, 2, 2, 5, 6], 0..6, 0, false);
         assert_eq!(cigar_to_string(&cigar), "3M1I2D2M");
     }
 
     #[test]
     fn test_cigar_with_adapter_and_deletion() {
-        let cigar = cigar_from_ref_positions(&[0, 1, 4, 5], 3, false);
+        let cigar = cigar_from_ref_positions(&[0, 1, 4, 5], 0..4, 3, false);
         assert_eq!(cigar_to_string(&cigar), "2M2D2M3S");
     }
 
     #[test]
+    fn test_cigar_read_starting_inside_an_insertion() {
+        // Two bases inserted after an anchor at 2 that the read does not
+        // include; the alignment starts at 3.
+        let cigar = cigar_from_ref_positions(&[1, 2, 2, 2, 3, 4], 2..6, 0, false);
+        assert_eq!(cigar_to_string(&cigar), "2I2M");
+    }
+
+    #[test]
+    fn test_cigar_read_starting_inside_an_insertion_with_adapter() {
+        let cigar = cigar_from_ref_positions(&[2, 2, 3, 4], 1..4, 2, true);
+        assert_eq!(cigar_to_string(&cigar), "2S1I2M");
+    }
+
+    #[test]
+    fn test_cigar_read_entirely_inside_an_insertion() {
+        let cigar = cigar_from_ref_positions(&[2, 2, 2, 2], 1..4, 0, false);
+        assert_eq!(cigar_to_string(&cigar), "3I");
+    }
+
+    #[test]
+    fn test_cigar_read_starting_on_the_second_base_of_a_substitution() {
+        // AC>TG at 5: both alt bases take position 5, and 6 is skipped. A
+        // read starting on the second alt base begins with it as an insertion.
+        let cigar = cigar_from_ref_positions(&[4, 5, 5, 7, 8], 2..5, 0, false);
+        assert_eq!(cigar_to_string(&cigar), "1I2M");
+    }
+
+    /// Fragment positions with an anchor at 1 and two bases inserted after it.
+    const WITH_INSERTION: [u32; 6] = [0, 1, 1, 1, 2, 3];
+
+    #[test]
+    fn test_leading_inserted_bases_mate_starting_on_the_first_inserted_base() {
+        assert_eq!(leading_inserted_bases(&WITH_INSERTION, &(2..6)), 2);
+    }
+
+    #[test]
+    fn test_leading_inserted_bases_mate_starting_on_the_last_inserted_base() {
+        assert_eq!(leading_inserted_bases(&WITH_INSERTION, &(3..6)), 1);
+    }
+
+    #[test]
+    fn test_leading_inserted_bases_mate_starting_just_after_the_insertion() {
+        assert_eq!(leading_inserted_bases(&WITH_INSERTION, &(4..6)), 0);
+    }
+
+    #[test]
+    fn test_leading_inserted_bases_mate_starting_on_the_anchor() {
+        assert_eq!(leading_inserted_bases(&WITH_INSERTION, &(1..6)), 0);
+    }
+
+    #[test]
+    fn test_leading_inserted_bases_mate_at_the_fragment_start() {
+        assert_eq!(leading_inserted_bases(&WITH_INSERTION, &(0..4)), 0);
+    }
+
+    #[test]
+    fn test_leading_inserted_bases_mate_entirely_inside_an_insertion() {
+        assert_eq!(leading_inserted_bases(&WITH_INSERTION, &(2..4)), 2);
+    }
+
+    #[test]
     fn test_cigar_single_base() {
-        let cigar = cigar_from_ref_positions(&[42], 0, false);
+        let cigar = cigar_from_ref_positions(&[42], 0..1, 0, false);
         assert_eq!(cigar_to_string(&cigar), "1M");
     }
 
@@ -577,7 +679,7 @@ mod tests {
     fn test_cigar_high_positions() {
         // Negative-strand R2: positions start from a high offset (ascending),
         // no adapter — CIGAR is identical to forward strand.
-        let cigar = cigar_from_ref_positions(&[100, 101, 102, 103, 104], 0, true);
+        let cigar = cigar_from_ref_positions(&[100, 101, 102, 103, 104], 0..5, 0, true);
         assert_eq!(cigar_to_string(&cigar), "5M");
     }
 
@@ -747,22 +849,19 @@ mod tests {
     }
 
     #[test]
-    fn test_mate_ref_positions_positive_strand_takes_left_end() {
-        let fragment = test_fragment(b"ACGTACGTAC", 100);
-        assert_eq!(mate_ref_positions(&fragment, 3, false), &[100, 101, 102]);
+    fn test_mate_genomic_range_positive_strand_takes_left_end() {
+        assert_eq!(mate_genomic_range(10, 3, false), 0..3);
     }
 
     #[test]
-    fn test_mate_ref_positions_negative_strand_takes_right_end() {
-        let fragment = test_fragment(b"ACGTACGTAC", 100);
-        assert_eq!(mate_ref_positions(&fragment, 3, true), &[107, 108, 109]);
+    fn test_mate_genomic_range_negative_strand_takes_right_end() {
+        assert_eq!(mate_genomic_range(10, 3, true), 7..10);
     }
 
     #[test]
-    fn test_mate_ref_positions_read_longer_than_fragment_returns_whole_fragment() {
-        let fragment = test_fragment(b"ACGT", 100);
-        assert_eq!(mate_ref_positions(&fragment, 10, false), &[100, 101, 102, 103]);
-        assert_eq!(mate_ref_positions(&fragment, 10, true), &[100, 101, 102, 103]);
+    fn test_mate_genomic_range_read_longer_than_fragment_covers_whole_fragment() {
+        assert_eq!(mate_genomic_range(4, 10, false), 0..4);
+        assert_eq!(mate_genomic_range(4, 10, true), 0..4);
     }
 
     #[test]

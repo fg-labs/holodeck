@@ -683,6 +683,19 @@ mod tests {
     }
 
     #[test]
+    fn test_leading_insertion_emits_dots_and_leaves_md_to_the_aligned_bases() {
+        // A read that starts inside an insertion: two inserted bases, then
+        // ref "CGTA" from position 0. CIGAR: 2I 4M.
+        let seq = b"TTCGTA";
+        let cig = cigar(&[(Kind::Insertion, 2), (Kind::Match, 4)]);
+        let tags = compute_call_tags(seq, &cig, b"CGTA", 0, true, MethylationMode::EmSeq, meth_all);
+        assert_eq!(tags.xm, b"..Z...".to_vec());
+        assert_eq!(tags.ym, b"..Z...".to_vec());
+        assert_eq!(tags.nm, 2);
+        assert_eq!(tags.md, "4");
+    }
+
+    #[test]
     fn test_deletion_increments_nm_and_emits_caret() {
         // Ref "ACGTA", read "ACTA" with the G at ref-pos 2 deleted. CIGAR:
         // 2M 1D 2M.

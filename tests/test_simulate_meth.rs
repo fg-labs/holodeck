@@ -1724,16 +1724,16 @@ fn bedgraph_cpg_calls(bedgraph: &std::path::Path) -> std::collections::HashMap<u
 }
 
 /// Simulate em-seq reads at about half methylation with perfect chemistry
-/// over the cytosine-rich reference carrying `variants`, and return the
-/// per-CpG calls from the cpg-truth bedGraph and from the golden BAM.
-/// `read_layout` follows `--read-length`: one or two lengths, optionally
-/// followed by `--single-end`.
-#[expect(clippy::type_complexity, reason = "two parallel per-CpG maps")]
-fn cpg_truth_and_golden_calls(
+/// over the cytosine-rich reference carrying `variants`, at `coverage`, and
+/// return the environment (which owns the outputs), the cpg-truth bedGraph
+/// and the golden BAM. `read_layout` follows `--read-length`: one or two
+/// lengths, optionally followed by `--single-end`.
+fn simulate_cpg_truth(
     read_layout: &[&str],
     fragment_mean: &str,
+    coverage: &str,
     variants: &[VcfVariant<'_>],
-) -> (std::collections::HashMap<u32, (u32, u32)>, std::collections::HashMap<u32, (u32, u32)>) {
+) -> (TestEnv, std::path::PathBuf, std::path::PathBuf) {
     let env = cytosine_rich_env();
     let out = env.output_prefix();
     let bg = env.dir.path().join("truth.bedGraph");
@@ -1755,7 +1755,7 @@ fn cpg_truth_and_golden_calls(
         "-o",
         out.to_str().unwrap(),
         "--coverage",
-        "10",
+        coverage,
         "--read-length",
     ];
     args.extend_from_slice(read_layout);
@@ -1780,7 +1780,20 @@ fn cpg_truth_and_golden_calls(
     ]);
     let (ok, _, stderr) = run_simulate(&args);
     assert!(ok, "simulate failed: {stderr}");
-    (bedgraph_cpg_calls(&bg), golden_bam_cpg_calls(&out.with_extension("golden.bam")))
+    let bam = out.with_extension("golden.bam");
+    (env, bg, bam)
+}
+
+/// The per-CpG calls from the cpg-truth bedGraph and from the golden BAM of
+/// [`simulate_cpg_truth`] at coverage 10.
+#[expect(clippy::type_complexity, reason = "two parallel per-CpG maps")]
+fn cpg_truth_and_golden_calls(
+    read_layout: &[&str],
+    fragment_mean: &str,
+    variants: &[VcfVariant<'_>],
+) -> (std::collections::HashMap<u32, (u32, u32)>, std::collections::HashMap<u32, (u32, u32)>) {
+    let (_env, bg, bam) = simulate_cpg_truth(read_layout, fragment_mean, "10", variants);
+    (bedgraph_cpg_calls(&bg), golden_bam_cpg_calls(&bam))
 }
 
 /// Assert the bedGraph and the golden BAM agree at every CpG, with both
@@ -1866,6 +1879,63 @@ fn test_cpg_truth_bedgraph_matches_golden_bam_with_variants() {
     ];
     let (bedgraph, bam) = cpg_truth_and_golden_calls(&["90"], "120", &variants);
     assert_truth_matches_golden(&bedgraph, &bam);
+}
+
+/// A homozygous insertion (`alts` holds the one ALT, starting with the
+/// anchor C) right after the C of the CpG at 0-based 121.
+fn insertion_after_cpg_c<'a>(alts: &'a [&'a str]) -> VcfVariant<'a> {
+    VcfVariant { chrom: "chr1", pos_1based: 122, ref_allele: "C", alt_alleles: alts, gt: "1|1" }
+}
+
+/// Mates that start inside an insertion after a CpG's C make no call at the
+/// C, in the golden BAM as in the truth. Short mates of long fragments never
+/// overlap, so the other mate cannot hide an extra call.
+#[test]
+fn test_cpg_truth_bedgraph_matches_golden_bam_for_mates_starting_inside_an_insertion() {
+    let alt = format!("C{}", "T".repeat(25));
+    let alts = [alt.as_str()];
+    let variants = [insertion_after_cpg_c(&alts)];
+    let (_env, bg, bam) = simulate_cpg_truth(&["30"], "120", "100", &variants);
+    assert_truth_matches_golden(&bedgraph_cpg_calls(&bg), &golden_bam_cpg_calls(&bam));
+}
+
+/// Mates that start inside a multi-base substitution starting at a CpG's C
+/// make the same calls in the golden BAM as in the truth. The golden BAM
+/// gives every substituted base the variant's first position, as it does an
+/// insertion's bases, so a mate starting on a later substituted base must not
+/// be aligned to (and call) that C.
+#[test]
+fn test_cpg_truth_bedgraph_matches_golden_bam_for_mates_starting_inside_an_mnp() {
+    // 0-based 121..133 is CGTACGTACGTA, with CpGs at 121, 125 and 129.
+    let variants = [VcfVariant {
+        chrom: "chr1",
+        pos_1based: 122,
+        ref_allele: "CGTACGTACGTA",
+        alt_alleles: &["GCATGCATGCAT"],
+        gt: "1|1",
+    }];
+    let (_env, bg, bam) = simulate_cpg_truth(&["30"], "120", "100", &variants);
+    assert_truth_matches_golden(&bedgraph_cpg_calls(&bg), &golden_bam_cpg_calls(&bam));
+}
+
+/// A read entirely inside an insertion is unmapped in the golden BAM and
+/// carries no `XM`/`YM`/`NM`/`MD`, though it keeps its strand tags.
+#[test]
+fn test_golden_bam_unmapped_read_inside_an_insertion_has_no_call_tags() {
+    let alt = format!("C{}", "T".repeat(60));
+    let alts = [alt.as_str()];
+    let variants = [insertion_after_cpg_c(&alts)];
+    let (_env, _bg, bam) = simulate_cpg_truth(&["30"], "120", "100", &variants);
+    let records = read_bam_records(&bam);
+    let unmapped: Vec<_> = records.iter().filter(|r| r.flags().is_unmapped()).collect();
+    assert!(!unmapped.is_empty(), "expected reads entirely inside the insertion");
+    for record in unmapped {
+        let data = record.data();
+        for tag in [*b"XM", *b"YM", *b"NM", *b"MD"] {
+            assert!(data.get(&DataTag::new(tag[0], tag[1])).is_none(), "unexpected {tag:?}");
+        }
+        assert!(data.get(&DataTag::new(b'X', b'G')).is_some(), "XG:Z missing");
+    }
 }
 
 #[test]
