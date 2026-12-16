@@ -18,7 +18,7 @@ use crate::fragment::extract_fragment;
 use crate::haplotype::build_haplotypes;
 use crate::output::fastq::FastqWriter;
 use crate::output::golden_bam::{GoldenBamMetadata, GoldenBamWriter};
-use crate::read::{generate_read_pair, mate_ref_positions};
+use crate::read::generate_read_pair;
 use crate::seed::{derive_seed, resolve_seed};
 use crate::sequence_dict::SequenceDictionary;
 use crate::version::VERSION;
@@ -168,13 +168,14 @@ pub struct Simulate {
 
     /// Write a per-CpG ground-truth methylation tally in MethylDackel's
     /// `extract` CpG bedGraph format. Columns: `chrom  start  end  rate
-    /// (0–100)  n_methylated  n_unmethylated`. For every reference CpG
-    /// covered by at least one simulated read, counts how many reads called
-    /// the site as methylated vs unmethylated according to the simulator's
+    /// (0–100)  n_methylated  n_unmethylated`, one row per CpG, one base
+    /// wide at its top-strand C. For every reference CpG covered by at least
+    /// one simulated read, counts how many simulated fragments called the
+    /// site as methylated vs unmethylated according to the simulator's
     /// per-haplotype, per-strand methylation bitmap (NOT the post-conversion
-    /// sequenced base). Lets downstream evaluators measure aligner-derived
-    /// methylation calls against ground truth using the same code paths
-    /// that consume MethylDackel output. Requires `--methylation-mode`.
+    /// sequenced base); a fragment whose mates both cover the CpG counts
+    /// once. Lets downstream evaluators measure aligner-derived methylation
+    /// calls against ground truth. Requires `--methylation-mode`.
     #[arg(long, value_name = "PATH")]
     pub cpg_truth_bedgraph: Option<std::path::PathBuf>,
 
@@ -881,32 +882,19 @@ impl Simulate {
                 bam_w.write_pair(&pair)?;
             }
 
-            // Tally CpG truth from each mate's genomic ref-position slice.
+            // Tally CpG truth from each mate's genomic bases. Each CpG is
+            // counted once per fragment, even where the mates overlap.
             if let (Some(tally), Some((cm, _))) = (cpg_truth.as_deref_mut(), methylation.as_ref()) {
-                let r1_positions =
-                    mate_ref_positions(&fragment, self.r1_length(), !fragment.is_forward);
-                tally.record_mate(
+                let r2_length = pair.read2.as_ref().map(|_| self.r2_length());
+                tally.record_fragment(
                     contig_idx,
-                    r1_positions,
+                    &fragment,
+                    self.r1_length(),
+                    r2_length,
                     &ref_cpgs,
                     cm,
-                    &haplotypes[hap_idx],
-                    hap_idx,
-                    fragment.is_forward,
+                    &haplotypes,
                 );
-                if pair.read2.is_some() {
-                    let r2_positions =
-                        mate_ref_positions(&fragment, self.r2_length(), fragment.is_forward);
-                    tally.record_mate(
-                        contig_idx,
-                        r2_positions,
-                        &ref_cpgs,
-                        cm,
-                        &haplotypes[hap_idx],
-                        hap_idx,
-                        fragment.is_forward,
-                    );
-                }
             }
 
             generated += 1;

@@ -614,6 +614,71 @@ pub fn read_bam_records(bam_path: &Path) -> Vec<RecordBuf> {
     reader.record_bufs(&header).map(|r| r.unwrap()).collect()
 }
 
+/// Per-CpG calls rebuilt from a single-contig golden BAM: CpG start
+/// (top-strand C, 0-based) to `(methylated, unmethylated)` calls. Each
+/// `YM:Z` CpG call (`Z` methylated, `z` unmethylated) is placed on the
+/// reference via POS/CIGAR; a bottom-strand (`XG:GA`) call sits on the CpG's
+/// G, one base right of the site start. A fragment whose two mates both call
+/// a CpG counts once there, as MethylDackel counts it.
+///
+/// # Panics
+/// Panics if a record lacks `YM:Z`, `XG:Z` or a name, or if a pair's mates
+/// make different calls at a CpG -- appropriate for tests.
+pub fn golden_bam_cpg_calls(bam_path: &Path) -> HashMap<u32, (u32, u32)> {
+    use noodles::sam::alignment::record::data::field::Tag;
+    use noodles::sam::alignment::record_buf::data::field::Value;
+
+    let string_tag = |rec: &RecordBuf, tag: Tag| -> Vec<u8> {
+        match rec.data().get(&tag) {
+            Some(Value::String(s)) => <_ as AsRef<[u8]>>::as_ref(s).to_vec(),
+            other => panic!("expected a string {tag:?} tag, got {other:?}"),
+        }
+    };
+    // (read name, CpG start) -> methylated; a pair's mates make the same call.
+    let mut fragment_calls: HashMap<(Vec<u8>, u32), bool> = HashMap::new();
+    for rec in read_bam_records(bam_path) {
+        let ym = string_tag(&rec, Tag::new(b'Y', b'M'));
+        let site_offset = u32::from(string_tag(&rec, Tag::new(b'X', b'G')) == b"GA");
+        let name: Vec<u8> = rec.name().expect("read name").to_vec();
+        let mut ref_pos = u32::try_from(usize::from(rec.alignment_start().unwrap()) - 1).unwrap();
+        let mut read_pos = 0usize;
+        for op in rec.cigar().as_ref() {
+            let len = op.len();
+            match op.kind() {
+                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                    for i in 0..len {
+                        if matches!(ym[read_pos + i], b'Z' | b'z') {
+                            let site = ref_pos + u32::try_from(i).unwrap() - site_offset;
+                            let methylated = ym[read_pos + i] == b'Z';
+                            let previous = fragment_calls.insert((name.clone(), site), methylated);
+                            assert!(
+                                previous.is_none_or(|p| p == methylated),
+                                "mates of {} disagree at CpG {site}",
+                                String::from_utf8_lossy(&name)
+                            );
+                        }
+                    }
+                    ref_pos += u32::try_from(len).unwrap();
+                    read_pos += len;
+                }
+                Kind::Insertion | Kind::SoftClip => read_pos += len,
+                Kind::Deletion | Kind::Skip => ref_pos += u32::try_from(len).unwrap(),
+                Kind::HardClip | Kind::Pad => {}
+            }
+        }
+    }
+    let mut calls: HashMap<u32, (u32, u32)> = HashMap::new();
+    for ((_, site), methylated) in fragment_calls {
+        let entry = calls.entry(site).or_default();
+        if methylated {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
+        }
+    }
+    calls
+}
+
 /// Read a gzipped file and return its contents as a string.
 pub fn read_gzipped(path: &Path) -> String {
     use std::io::Read;

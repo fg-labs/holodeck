@@ -294,7 +294,7 @@ The "warn and continue" case lets you experimentally drop chemistry from a methy
 Both flags write MethylDackel-compatible CpG bedGraphs, but they represent different quantities:
 
 - **`methylate --bedgraph`**: computed directly from the methylation bitmap stored in the VCF. It reports the closed-form population fraction — the fraction of haplotype × strand draws at each CpG that were set to methylated — without simulating any reads. Use this to inspect the methylation truth before running simulate.
-- **`simulate --cpg-truth-bedgraph`**: computed from the reads that actually covered each CpG during simulation. It is coverage-weighted: CpGs covered by more reads contribute more observations. Use this as the ground truth for comparing against a MethylDackel extract run on aligned simulated reads.
+- **`simulate --cpg-truth-bedgraph`**: computed from the simulated fragments that actually covered each CpG. It is coverage-weighted: CpGs covered by more fragments contribute more observations, and a fragment whose two mates both cover a CpG counts once. Use this as the ground truth for comparing against a MethylDackel extract run on aligned simulated reads.
 
 Both outputs have value: `methylate --bedgraph` validates the methylation assignment; `simulate --cpg-truth-bedgraph` validates the full simulate-align-extract pipeline.
 
@@ -317,7 +317,7 @@ holodeck simulate \
   --output sim
 ```
 
-When `--cpg-truth-bedgraph <PATH>` is set on `simulate`, holodeck writes a per-CpG ground-truth methylation tally in MethylDackel's `extract` CpG bedGraph format (`chrom  start  end  rate(0–100)  n_methylated  n_unmethylated`, with a `track` header line). For every reference CpG covered by at least one simulated read, it counts how many read mates called the site as methylated vs unmethylated according to the simulator's per-haplotype, per-strand methylation bitmap. Sites are emitted in genomic order. The output is format-identical to MethylDackel's so a downstream concordance script can compare aligner-derived methylation calls (from real or simulated BAMs through MethylDackel) against ground truth using the same code paths.
+When `--cpg-truth-bedgraph <PATH>` is set on `simulate`, holodeck writes a per-CpG ground-truth methylation tally in MethylDackel's `extract` CpG bedGraph format (`chrom  start  end  rate(0–100)  n_methylated  n_unmethylated`, with a `track` header line). For every reference CpG covered by at least one simulated read, it counts how many simulated fragments called the site as methylated vs unmethylated according to the simulator's per-haplotype, per-strand methylation bitmap. A fragment whose two mates both cover a CpG is counted once there, as MethylDackel counts it when the mates agree, so the truth makes the same calls at every CpG as the golden BAM's `YM:Z` (except for a read that starts inside a multi-base alternate allele, an insertion or a multi-base substitution, where the golden BAM's CIGAR aligns the read's first base to the variant's first reference position). Sites are emitted in genomic order. Each row is one base wide, at the CpG's top-strand C; MethylDackel's `--mergeContext` rows span both bases of the CpG, so match its calls (from real or simulated BAMs) to the truth by CpG start.
 
 #### Interpreting the methylation-simulated golden BAM
 
@@ -393,8 +393,8 @@ For a zero-error simulation (`--max-error-rate 0`), `XM == YM` byte-for-byte und
 
 Two correctness checks that fall out of running existing tools on the perfect-truth golden BAM. **Both are em-seq only** — Bismark and MethylDackel re-derive methylation calls from `SEQ` vs reference using bisulfite formulas, so they will return inverted calls on a TAPS BAM regardless of what `XM:Z` says. For TAPS, validate against `--cpg-truth-bedgraph` directly using `XM`/`YM` (which are biology-faithful in both modes) or via a TAPS-aware extractor.
 
-1. **Bismark methylation extractor on the em-seq golden BAM ≈ truth bedGraph.** Run `bismark_methylation_extractor --comprehensive --bedGraph` against the golden BAM. The resulting per-CpG bedGraph should match `--cpg-truth-bedgraph` exactly under zero errors. With errors, the divergence is bounded by the rate at which the error model corrupts CpG cytosines.
-2. **MethylDackel extract on the em-seq golden BAM ≈ truth bedGraph.** `MethylDackel extract --mergeContext` reads `XG:Z` and emits a CpG bedGraph in the same format as `--cpg-truth-bedgraph`. Identical-comparison invariant under zero errors.
+1. **Bismark methylation extractor on the em-seq golden BAM ≈ truth bedGraph.** Run `bismark_methylation_extractor --comprehensive --bedGraph` against the golden BAM. Its bedGraph reports each strand's cytosine on its own row, so a CpG's C and G rows should sum to `--cpg-truth-bedgraph`'s counts (not checked by holodeck's tests). With errors, the divergence is bounded by the rate at which the error model corrupts CpG cytosines.
+2. **MethylDackel extract on the em-seq golden BAM ≈ truth bedGraph.** `MethylDackel extract --mergeContext` reads `XG:Z` and emits a per-CpG bedGraph whose counts equal `--cpg-truth-bedgraph`'s at every CpG with no sequencing errors, full conversion and no variant at a CpG (its rows span both bases of the CpG; the truth's span the C). At a variant the truth follows the golden BAM's `YM:Z`, which can differ from what MethylDackel reads off the bases.
 
 Note: `samtools calmd` is **not** a valid validator for the methylation-tagged golden BAM. It recomputes standard `NM`/`MD` from the unconverted reference and does not preserve the suppression of `C→T` (top) and `G→A` (bottom) events, so running it against a correctly-tagged record will produce spurious diffs.
 
