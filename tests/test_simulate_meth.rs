@@ -2586,3 +2586,278 @@ fn test_cf_identical_across_mates_and_mix_present() {
     assert!(seen_failed, "at failure_rate 0.5 some molecules must be flagged cf:i:1");
     assert!(seen_converted, "at failure_rate 0.5 some molecules must be cf:i:0");
 }
+
+/// A homozygous C>T SNP at a CpG's C removes the CpG from both haplotypes:
+/// the golden BAM's `YM:Z` makes no call there on either strand and the truth
+/// bedGraph has no row, while `XM:Z` reads the T as an unmethylated C.
+#[test]
+fn test_cpg_removed_by_a_snp_gets_no_truth_call() {
+    let env = cytosine_rich_env();
+    // "ACGT" repeated: the CpG at 0-based 41-42; the SNP is at its C.
+    let variants_vcf = env.write_vcf(
+        "sample1",
+        &[("chr1", 1000)],
+        &[VcfVariant {
+            chrom: "chr1",
+            pos_1based: 42,
+            ref_allele: "C",
+            alt_alleles: &["T"],
+            gt: "1|1",
+        }],
+    );
+    let vcf = methylate_to_vcf_with_variants(
+        &env,
+        &env.fasta_path,
+        Some(&variants_vcf),
+        1.0,
+        42,
+        "meth.vcf.gz",
+    );
+    let out = env.output_prefix();
+    let bedgraph = env.dir.path().join("truth.bedGraph");
+    let (ok, _, stderr) = run_simulate(&[
+        "simulate",
+        "-r",
+        env.fasta_path.to_str().unwrap(),
+        "-v",
+        vcf.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--coverage",
+        "10",
+        "--read-length",
+        "50",
+        "--fragment-mean",
+        "100",
+        "--fragment-stddev",
+        "10",
+        "--min-error-rate",
+        "0",
+        "--max-error-rate",
+        "0",
+        "--methylation-mode",
+        "em-seq",
+        "--methylation-conversion-rate",
+        "1.0",
+        "--methylation-failure-rate",
+        "0.0",
+        "--cpg-truth-bedgraph",
+        bedgraph.to_str().unwrap(),
+        "--golden-bam",
+        "--threads",
+        "1",
+    ]);
+    assert!(ok, "simulate failed: {stderr}");
+
+    let truth = std::fs::read_to_string(&bedgraph).unwrap();
+    let starts: Vec<&str> = truth.lines().skip(1).map(|l| l.split('\t').nth(1).unwrap()).collect();
+    assert!(!starts.contains(&"41"), "the removed CpG must have no truth row");
+    assert!(starts.contains(&"37") && starts.contains(&"45"), "its neighbours keep theirs");
+
+    let xm_tag = DataTag::new(b'X', b'M');
+    let ym_tag = DataTag::new(b'Y', b'M');
+    let xg_tag = DataTag::new(b'X', b'G');
+    let (mut covering_ct, mut covering_ga) = (0, 0);
+    for rec in read_bam_records(&out.with_extension("golden.bam")) {
+        let Some(start_1based) = rec.alignment_start() else { continue };
+        let start = usize::from(start_1based) - 1;
+        let (Some(DataValue::String(xm)), Some(DataValue::String(ym)), Some(DataValue::String(xg))) =
+            (rec.data().get(&xm_tag), rec.data().get(&ym_tag), rec.data().get(&xg_tag))
+        else {
+            panic!("XM, YM and XG must be present");
+        };
+        // Reads are 50M here (a SNP adds no indel); a CT read calls the C at
+        // 41, a GA read the G at 42.
+        let is_ga = <_ as AsRef<[u8]>>::as_ref(xg) == b"GA";
+        let call_pos = if is_ga { 42 } else { 41 };
+        if !(start..start + ym.len()).contains(&call_pos) {
+            continue;
+        }
+        if is_ga {
+            covering_ga += 1;
+        } else {
+            covering_ct += 1;
+        }
+        let offset = call_pos - start;
+        assert_eq!(ym[offset], b'.', "YM must make no call at the removed CpG");
+        assert_eq!(xm[offset], b'z', "XM reads the converted base as an unmethylated CpG");
+    }
+    assert!(covering_ct > 0, "expected top-strand reads over the C at 41");
+    assert!(covering_ga > 0, "expected bottom-strand reads over the G at 42");
+}
+
+/// What a golden BAM's reads say at each reference position, keyed by the
+/// position and whether a bottom-strand (`XG:Z:GA`) read said it.
+struct YmCalls {
+    /// Positions of `YM:Z` CpG calls (`Z`/`z`).
+    calls: std::collections::HashSet<(usize, bool)>,
+    /// Positions the reads span (aligned or deleted bases).
+    covered: std::collections::HashSet<(usize, bool)>,
+    /// Every `YM:Z` letter other than `.`, with its position.
+    letters: std::collections::HashSet<(usize, bool, u8)>,
+}
+
+/// The `YM:Z` calls of the golden BAM at `bam`, by reference position.
+fn ym_call_positions(bam: &std::path::Path) -> YmCalls {
+    use noodles::sam::alignment::record::cigar::op::Kind;
+
+    let ym_tag = DataTag::new(b'Y', b'M');
+    let xg_tag = DataTag::new(b'X', b'G');
+    let mut calls = std::collections::HashSet::new();
+    let mut covered = std::collections::HashSet::new();
+    let mut letters = std::collections::HashSet::new();
+    for rec in read_bam_records(bam) {
+        let Some(start) = rec.alignment_start() else { continue };
+        let (Some(DataValue::String(ym)), Some(DataValue::String(xg))) =
+            (rec.data().get(&ym_tag), rec.data().get(&xg_tag))
+        else {
+            panic!("YM and XG must be present");
+        };
+        let is_ga = <_ as AsRef<[u8]>>::as_ref(xg) == b"GA";
+        let (mut ref_pos, mut read_pos) = (usize::from(start) - 1, 0);
+        for op in rec.cigar().as_ref() {
+            match op.kind() {
+                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                    for i in 0..op.len() {
+                        covered.insert((ref_pos + i, is_ga));
+                        if ym[read_pos + i] != b'.' {
+                            letters.insert((ref_pos + i, is_ga, ym[read_pos + i]));
+                        }
+                        if matches!(ym[read_pos + i], b'Z' | b'z') {
+                            calls.insert((ref_pos + i, is_ga));
+                        }
+                    }
+                    ref_pos += op.len();
+                    read_pos += op.len();
+                }
+                Kind::Insertion | Kind::SoftClip => read_pos += op.len(),
+                Kind::Deletion | Kind::Skip => {
+                    covered.extend((ref_pos..ref_pos + op.len()).map(|p| (p, is_ga)));
+                    ref_pos += op.len();
+                }
+                Kind::HardClip | Kind::Pad => {}
+            }
+        }
+    }
+    YmCalls { calls, covered, letters }
+}
+
+/// Indels and a SNP at reference CpGs: whether each strand of the read's
+/// haplotype still has the CpG decides whether `YM:Z` calls it, and the truth
+/// bedGraph has a row wherever either strand calls it.
+#[test]
+fn test_cpg_calls_follow_the_haplotype_at_indels() {
+    // Motifs planted in a non-repetitive background, each variant homozygous.
+    let mut seq = helpers::non_repetitive_seq(600);
+    seq[100..107].copy_from_slice(b"ATCCGAT"); // CpG at 103-104
+    seq[250..256].copy_from_slice(b"AACGTT"); // CpG at 252-253
+    seq[400..406].copy_from_slice(b"AACGTT"); // CpG at 402-403
+    seq[500..506].copy_from_slice(b"AACGTT"); // CpG at 502-503
+    let env = TestEnv::new(&[("chr1", &seq)]);
+    let variants = [
+        // Deleting one C of CCG leaves ATCGAT: the reference G at 104 still
+        // follows a C (the one at 102), but the CpG's own C at 103 is gone.
+        VcfVariant {
+            chrom: "chr1",
+            pos_1based: 103,
+            ref_allele: "CC",
+            alt_alleles: &["C"],
+            gt: "1|1",
+        },
+        // C>CGA: the C at 252 is followed by the inserted G; the reference G
+        // at 253 now follows an A.
+        VcfVariant {
+            chrom: "chr1",
+            pos_1based: 253,
+            ref_allele: "C",
+            alt_alleles: &["CGA"],
+            gt: "1|1",
+        },
+        // C>CAC: the C at 402 is followed by an A; the reference G at 403
+        // follows the inserted C.
+        VcfVariant {
+            chrom: "chr1",
+            pos_1based: 403,
+            ref_allele: "C",
+            alt_alleles: &["CAC"],
+            gt: "1|1",
+        },
+        // G>A at the CpG's G removes it on both strands.
+        VcfVariant {
+            chrom: "chr1",
+            pos_1based: 504,
+            ref_allele: "G",
+            alt_alleles: &["A"],
+            gt: "1|1",
+        },
+    ];
+    let variants_vcf = env.write_vcf("sample1", &[("chr1", 600)], &variants);
+    let vcf = methylate_to_vcf_with_variants(
+        &env,
+        &env.fasta_path,
+        Some(&variants_vcf),
+        1.0,
+        42,
+        "meth.vcf.gz",
+    );
+    let out = env.output_prefix();
+    let bedgraph = env.dir.path().join("truth.bedGraph");
+    let (ok, _, stderr) = run_simulate(&[
+        "simulate",
+        "-r",
+        env.fasta_path.to_str().unwrap(),
+        "-v",
+        vcf.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--coverage",
+        "30",
+        "--read-length",
+        "50",
+        "--fragment-mean",
+        "100",
+        "--fragment-stddev",
+        "10",
+        "--min-error-rate",
+        "0",
+        "--max-error-rate",
+        "0",
+        "--methylation-mode",
+        "em-seq",
+        "--methylation-conversion-rate",
+        "1.0",
+        "--methylation-failure-rate",
+        "0.0",
+        "--cpg-truth-bedgraph",
+        bedgraph.to_str().unwrap(),
+        "--golden-bam",
+        "--threads",
+        "1",
+    ]);
+    assert!(ok, "simulate failed: {stderr}");
+
+    let truth = std::fs::read_to_string(&bedgraph).unwrap();
+    let rows: std::collections::HashSet<usize> =
+        truth.lines().skip(1).map(|l| l.split('\t').nth(1).unwrap().parse().unwrap()).collect();
+    // Every CpG is methylated, so a strand that no longer has the CpG would
+    // show up as an unmethylated count.
+    for line in truth.lines().skip(1) {
+        assert_eq!(line.split('\t').nth(5), Some("0"), "unmethylated truth calls in {line:?}");
+    }
+    let YmCalls { calls, covered, letters } = ym_call_positions(&out.with_extension("golden.bam"));
+    // Deleting the C at 103 puts the reference CHG C at 102 in a methylated
+    // haplotype CpG: YM calls it as methylated CHG.
+    assert!(letters.contains(&(102, false, b'X')), "YM at the CHG-turned-CpG C at 102");
+    assert!(!letters.contains(&(102, false, b'x')), "YM must not call 102 unmethylated");
+    // (site, top-strand call at the C, bottom-strand call at the G)
+    for (site, top, bottom) in
+        [(103, false, true), (252, true, false), (402, false, true), (502, false, false)]
+    {
+        // Without reads over the site, the absent calls would pass vacuously.
+        assert!(covered.contains(&(site, false)), "no top-strand read spans {site}");
+        assert!(covered.contains(&(site + 1, true)), "no bottom-strand read spans {}", site + 1);
+        assert_eq!(calls.contains(&(site, false)), top, "top-strand call at {site}");
+        assert_eq!(calls.contains(&(site + 1, true)), bottom, "bottom-strand call at {}", site + 1);
+        assert_eq!(rows.contains(&site), top || bottom, "truth row at {site}");
+    }
+}

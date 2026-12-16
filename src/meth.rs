@@ -55,6 +55,8 @@
 
 use rand::Rng;
 
+use std::sync::Arc;
+
 use bitvec::vec::BitVec;
 
 /// Default target methylation fraction for CpG-island-interior CpGs.
@@ -205,23 +207,33 @@ pub struct MethylationTable {
     /// Bottom-strand methylation bitmap, same shape as `top` but for the
     /// reverse-complement strand.
     bottom: BitVec,
+    /// Haplotype position of the top-strand C of each of the haplotype's
+    /// CpGs, ascending, for [`Self::call`]. Haplotypes without variants share
+    /// the reference's.
+    cpgs: Arc<[u32]>,
 }
 
 impl MethylationTable {
     /// Build an empty methylation table of the given length (no methylation
-    /// anywhere). Test-only: production code always builds tables via
-    /// [`Self::from_haplotype`] / [`ContigMethylation::from_haplotypes`].
+    /// anywhere) with no CpG list, so [`Self::call`] makes no call anywhere.
+    /// Test-only, for tests that set bits and read them back with
+    /// [`Self::is_methylated`]; a test whose bits [`Self::call`] must answer
+    /// builds its table with [`Self::with_cpgs`]. Production code always
+    /// builds tables via [`Self::from_haplotype`] /
+    /// [`ContigMethylation::from_haplotypes`] or the VCF reader.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn empty(len: usize) -> Self {
-        Self::with_len(len)
+        Self::with_cpgs(len, Arc::from([]))
     }
 
-    /// Build an empty methylation table with the given length (all bits
-    /// `false`). Used by [`Self::from_haplotype`] and the VCF reader.
+    /// Build an empty table of `len` bases for a haplotype whose CpGs' top-
+    /// strand Cs are at the ascending haplotype positions `cpgs`, so that
+    /// [`Self::call`] can tell where the haplotype has a CpG.
     #[must_use]
-    pub(crate) fn with_len(len: usize) -> Self {
-        Self { top: BitVec::repeat(false, len), bottom: BitVec::repeat(false, len) }
+    pub(crate) fn with_cpgs(len: usize, cpgs: Arc<[u32]>) -> Self {
+        debug_assert!(cpgs.is_sorted(), "CpG positions must be ascending");
+        Self { top: BitVec::repeat(false, len), bottom: BitVec::repeat(false, len), cpgs }
     }
 
     /// Build a methylation table for a single haplotype by materializing the
@@ -271,7 +283,7 @@ impl MethylationTable {
     /// `len` bases, as described on [`Self::from_haplotype`].
     fn draw(len: usize, sites: &CpgSites, model: &MethylationModel, rng: &mut impl Rng) -> Self {
         assert!(model.validate().is_ok(), "invalid MethylationModel: {model:?}");
-        let mut table = Self::with_len(len);
+        let mut table = Self::with_cpgs(len, Arc::clone(&sites.positions));
 
         let mut prev_state: Option<bool> = None;
         let mut prev_pos: u32 = 0;
@@ -316,6 +328,24 @@ impl MethylationTable {
     pub fn is_methylated(&self, pos: u32, is_negative_strand: bool) -> bool {
         let bv = if is_negative_strand { &self.bottom } else { &self.top };
         bv.get(pos as usize).is_some_and(|b| *b)
+    }
+
+    /// The call a read from the given strand makes at haplotype position
+    /// `pos`: `Some(methylated)` when `pos` holds the strand's C of one of
+    /// the haplotype's CpGs (the top-strand C at `pos`, or the bottom-strand
+    /// C on the G at `pos` with the CpG's C at `pos - 1`), `None` when the
+    /// haplotype has no CpG there, e.g. where a variant removed a reference
+    /// CpG.
+    ///
+    /// Methylation bits are only ever set at the haplotype's CpGs, so a set
+    /// bit answers without looking the CpG up.
+    #[must_use]
+    pub(crate) fn call(&self, pos: u32, is_negative_strand: bool) -> Option<bool> {
+        let cpg_c = if is_negative_strand { pos.checked_sub(1)? } else { pos };
+        let is_methylated = self.is_methylated(pos, is_negative_strand);
+        let is_cpg = || self.cpgs.binary_search(&cpg_c).is_ok();
+        debug_assert!(!is_methylated || is_cpg(), "methylation bit set off a CpG at {pos}");
+        (is_methylated || is_cpg()).then_some(is_methylated)
     }
 
     /// Length of each per-strand bitmap (equals the haplotype's materialized
@@ -474,8 +504,9 @@ pub struct MethylationConfig<'a> {
 
 /// The CpGs of one haplotype sequence.
 struct CpgSites {
-    /// Position of each CpG's top-strand C, ascending.
-    positions: Vec<u32>,
+    /// Position of each CpG's top-strand C, ascending, shared with the
+    /// tables drawn from these sites.
+    positions: Arc<[u32]>,
     /// Island / shore / open-sea context of each CpG in `positions`.
     contexts: Vec<CpgContext>,
 }
@@ -487,7 +518,7 @@ impl CpgSites {
     fn find(sequence: &[u8]) -> Self {
         let positions = find_reference_cpgs(sequence);
         let contexts = classify_cpg_contexts(&positions, &island_runs(sequence));
-        Self { positions, contexts }
+        Self { positions: positions.into(), contexts }
     }
 }
 
@@ -1818,5 +1849,16 @@ mod tests {
         // bases[0] (covers hap 17, methylated bottom) -> T
         // bases[4] (covers hap 13, unmethylated) -> stays C
         assert_eq!(&bases, b"TAAAC");
+    }
+
+    #[test]
+    fn test_call_is_none_without_a_cpg() {
+        let mut table = MethylationTable::with_cpgs(8, Arc::from([5]));
+        table.set_top(5, true);
+        assert_eq!(table.call(5, false), Some(true));
+        assert_eq!(table.call(6, true), Some(false));
+        assert_eq!(table.call(1, false), None);
+        assert_eq!(table.call(5, true), None, "the bottom-strand call is on the G");
+        assert_eq!(table.call(0, true), None, "no CpG can end at position 0");
     }
 }

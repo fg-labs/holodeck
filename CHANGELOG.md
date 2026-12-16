@@ -25,6 +25,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   49 s with a 3.5-million-variant VCF. Part of this comes from the change
   above; the rest leaves the output unchanged. `simulate` shares the faster
   haplotype fragment extraction.
+- `simulate` makes no truth call at a reference CpG that a variant removed
+  from the read's haplotype: the golden BAM's `YM:Z` is `.` there and the CpG
+  truth bedGraph counts no call. Both called it before, unmethylated where a
+  SNP replaced the C. Whether a haplotype has a CpG is decided per strand
+  from the haplotype's own sequence, so, for example, deleting one C of `CCG`
+  keeps the CpG. `XM:Z` is unchanged. The truth therefore differs from what
+  MethylDackel or Bismark report at CpGs a variant removed. In the library,
+  the truth closure of `compute_call_tags` also takes whether the reference
+  has a CpG at the position and returns `Option<bool>` (`None`: no CpG on
+  the haplotype). `read_contig_methylation` rejects an `MT`/`MB` value of
+  `1` where the haplotype has no CpG on that strand.
 - Lowercase bases in a VCF alternate allele are treated as real bases, not as
   ambiguous reference positions, when `simulate` filters reads with
   `--max-n-frac`.

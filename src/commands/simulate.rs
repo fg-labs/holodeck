@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::BufWriter;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use clap::Parser;
@@ -163,9 +164,12 @@ pub struct Simulate {
     /// covered by at least one simulated read, counts how many reads called
     /// the site as methylated vs unmethylated according to the simulator's
     /// per-haplotype, per-strand methylation bitmap (NOT the post-conversion
-    /// sequenced base). Lets downstream evaluators measure aligner-derived
-    /// methylation calls against ground truth using the same code paths
-    /// that consume MethylDackel output. Requires `--methylation-mode`.
+    /// sequenced base). A read whose haplotype has no CpG there (a variant
+    /// removed it) makes no call, so a CpG removed on every haplotype has no
+    /// row. Lets downstream evaluators measure
+    /// aligner-derived methylation calls against ground truth using the same
+    /// code paths that consume MethylDackel output. Requires
+    /// `--methylation-mode`.
     #[arg(long, value_name = "PATH")]
     pub cpg_truth_bedgraph: Option<std::path::PathBuf>,
 
@@ -671,6 +675,15 @@ impl Simulate {
         // of the sample on haploid / triploid genomes.
         let haplotypes = build_haplotypes(variants, sample_ploidy, rng);
 
+        // Reference CpG positions, found once per contig when methylation is
+        // simulated: they give the methylation tables of haplotypes without
+        // variants their CpGs, and the CpG truth bedGraph its sites.
+        let reference_cpgs: Arc<[u32]> = if self.methylation_mode.is_some() {
+            crate::meth::find_reference_cpgs(&reference).into()
+        } else {
+            Arc::from([])
+        };
+
         // Build per-haplotype methylation tables AFTER haplotypes exist so
         // that variant-driven CpG creations/destructions are reflected on
         // each haplotype's bitmap. Methylation truth must come from a VCF
@@ -686,10 +699,11 @@ impl Simulate {
                      records were not loaded (should be caught by validate())"
                 )
             })?;
-            let cm = crate::vcf::methylation::load_contig_methylation_from_records(
+            let cm = crate::vcf::methylation::load_contig_methylation_with_cpgs(
                 records,
                 contig_name,
                 &reference,
+                &reference_cpgs,
                 variants,
                 sample_ploidy,
             )?
@@ -724,14 +738,9 @@ impl Simulate {
                 failure_rate: self.methylation_failure_rate.unwrap_or(DEFAULT_FAILURE_RATE),
             });
 
-        // Precompute reference CpG positions once per contig (only when the
-        // CpG truth bedGraph is requested — otherwise we'd waste a scan).
-        // The list is reused for every fragment's per-mate tally.
-        let ref_cpgs: Vec<u32> = if cpg_truth.is_some() {
-            crate::meth::find_reference_cpgs(&reference)
-        } else {
-            Vec::new()
-        };
+        // The CpG truth bedGraph requires --methylation-mode, so the reference
+        // CpGs above serve every fragment's per-mate tally.
+        let ref_cpgs = &*reference_cpgs;
         let mut cpg_truth = cpg_truth;
 
         let mut generated: u64 = 0;
@@ -859,7 +868,7 @@ impl Simulate {
                 tally.record_mate(
                     contig_idx,
                     r1_positions,
-                    &ref_cpgs,
+                    ref_cpgs,
                     cm,
                     &haplotypes[hap_idx],
                     hap_idx,
@@ -875,7 +884,7 @@ impl Simulate {
                     tally.record_mate(
                         contig_idx,
                         r2_positions,
-                        &ref_cpgs,
+                        ref_cpgs,
                         cm,
                         &haplotypes[hap_idx],
                         hap_idx,

@@ -239,14 +239,14 @@ mod tests {
     ) -> (Vec<u8>, ContigMethylation) {
         // Reference ACGT: CpG at top-C pos 1 and bottom-C pos 2.
         let reference = b"ACGT".to_vec();
-        let mut h0 = MethylationTable::with_len(4);
+        let mut h0 = MethylationTable::empty(4);
         if hap0.top {
             h0.set_top(1, true);
         }
         if hap0.bottom {
             h0.set_bottom(2, true);
         }
-        let mut h1 = MethylationTable::with_len(4);
+        let mut h1 = MethylationTable::empty(4);
         if hap1.top {
             h1.set_top(1, true);
         }
@@ -302,7 +302,7 @@ mod tests {
     fn population_fraction_bedgraph_no_cpg_emits_only_header() {
         // Reference with no CpG: "AATT".
         let reference = b"AATT".to_vec();
-        let h0 = MethylationTable::with_len(4);
+        let h0 = MethylationTable::empty(4);
         let cm = ContigMethylation::from_tables(vec![h0]);
         let dict = single_contig_dict("chr1", reference.len());
         let mut buf = Vec::new();
@@ -320,12 +320,12 @@ mod tests {
         // Reference ACGTACG has two CpGs: top-C at pos 1 and pos 5.
         // Diploid, all four (hap × strand) bits set for both sites.
         let reference = b"ACGTACG".to_vec();
-        let mut h0 = MethylationTable::with_len(7);
+        let mut h0 = MethylationTable::empty(7);
         h0.set_top(1, true);
         h0.set_bottom(2, true);
         h0.set_top(5, true);
         h0.set_bottom(6, true);
-        let mut h1 = MethylationTable::with_len(7);
+        let mut h1 = MethylationTable::empty(7);
         h1.set_top(1, true);
         h1.set_bottom(2, true);
         h1.set_top(5, true);
@@ -347,11 +347,11 @@ mod tests {
         // 33.33%, which MethylDackel reports as the integer `33`. This pins
         // the rounding: an unrounded f64 would print `33.33333333333333`.
         let reference = b"ACGT".to_vec();
-        let mut h0 = MethylationTable::with_len(4);
+        let mut h0 = MethylationTable::empty(4);
         h0.set_top(1, true);
-        let mut h1 = MethylationTable::with_len(4);
+        let mut h1 = MethylationTable::empty(4);
         h1.set_top(1, true);
-        let h2 = MethylationTable::with_len(4);
+        let h2 = MethylationTable::empty(4);
         let cm = ContigMethylation::from_tables(vec![h0, h1, h2]);
         let dict = single_contig_dict("chr1", reference.len());
         let mut buf = Vec::new();
@@ -415,8 +415,8 @@ mod tests {
         // unmethylated (default-zero bits).
         // Hap1 has the +2 insertion → length = 8. Its CpG is methylated on
         // both strands at the shifted haplotype coordinates.
-        let h0 = MethylationTable::with_len(reference.len());
-        let mut h1 = MethylationTable::with_len(reference.len() + 2);
+        let h0 = MethylationTable::empty(reference.len());
+        let mut h1 = MethylationTable::empty(reference.len() + 2);
         h1.set_top(4, true);
         h1.set_bottom(5, true);
         let cm = ContigMethylation::from_tables(vec![h0, h1]);
@@ -446,8 +446,8 @@ mod tests {
             genotype: Genotype::parse("0|1").unwrap(),
         }];
         let haplotypes = build_haplotypes(&variants, 2, &mut rand::rng());
-        let mut h0 = MethylationTable::with_len(reference.len());
-        let h1 = MethylationTable::with_len(reference.len());
+        let mut h0 = MethylationTable::empty(reference.len());
+        let h1 = MethylationTable::empty(reference.len());
         // Hap0 carries the reference CpG and is fully methylated.
         h0.set_top(1, true);
         h0.set_bottom(2, true);
@@ -472,8 +472,8 @@ mod tests {
         let reference = b"ACGT".to_vec();
         // methylation says 2 haplotypes…
         let cm = ContigMethylation::from_tables(vec![
-            MethylationTable::with_len(reference.len()),
-            MethylationTable::with_len(reference.len()),
+            MethylationTable::empty(reference.len()),
+            MethylationTable::empty(reference.len()),
         ]);
         // …but caller passes only 1 haplotype.
         let haplotypes = build_haplotypes(&[], 1, &mut rand::rng());
@@ -500,8 +500,8 @@ mod tests {
             genotype: Genotype::parse("1|1").unwrap(),
         }];
         let haplotypes = build_haplotypes(&variants, 2, &mut rand::rng());
-        let h0 = MethylationTable::with_len(reference.len());
-        let h1 = MethylationTable::with_len(reference.len());
+        let h0 = MethylationTable::empty(reference.len());
+        let h1 = MethylationTable::empty(reference.len());
         let cm = ContigMethylation::from_tables(vec![h0, h1]);
 
         let mut buf = Vec::new();
