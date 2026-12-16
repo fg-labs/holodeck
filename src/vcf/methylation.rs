@@ -464,7 +464,7 @@ pub fn write_contig<W: std::io::Write>(
     // Pre-compute per-variant, per-haplotype absolute CpG hap-coords so we can
     // look them up when writing variant records.
     let var_hap_coords =
-        per_variant_per_hap_cpg_offsets_with_haplotypes(reference, variants, &haplotypes);
+        per_variant_per_hap_cpg_offsets_with_haplotypes(reference, variants, &haplotypes, None);
 
     // Step 1: Build sorted emit list.
     //
@@ -671,13 +671,23 @@ fn format_variant_meth_field(
 /// callers share that slice with [`classify_cpgs_with_haplotypes`] and the
 /// writer's per-haplotype bit-string helpers so the `(seed=0)` haplotype
 /// layout is materialized exactly once per contig.
+///
+/// When `haplotype_cpgs` is given, it is filled with every CpG of each
+/// haplotype that carries a variant (absolute hap-coord top-C positions,
+/// ascending, indexed by allele index), whether a variant owns it or not.
+/// Haplotypes without variants are left empty, as they have the reference's
+/// CpGs; so is everything when there are no variants.
 fn per_variant_per_hap_cpg_offsets_with_haplotypes(
     reference: &[u8],
     variants: &[VariantRecord],
     haplotypes: &[crate::haplotype::Haplotype],
+    mut haplotype_cpgs: Option<&mut Vec<Vec<u32>>>,
 ) -> Vec<Vec<Vec<u32>>> {
     if variants.is_empty() {
         return Vec::new();
+    }
+    if let Some(out) = haplotype_cpgs.as_deref_mut() {
+        *out = vec![Vec::new(); haplotypes.len()];
     }
 
     // Result: outer indexed by variant_index, inner by hap_allele_index.
@@ -746,6 +756,12 @@ fn per_variant_per_hap_cpg_offsets_with_haplotypes(
                 && hi < n_haps
             {
                 hap_coords[vi][hi].push(hpos); // absolute hap coord of top-C
+            }
+            if let Some(out) = haplotype_cpgs.as_deref_mut()
+                && hi < n_haps
+                && !haplotype.is_reference()
+            {
+                out[hi].push(hpos); // scan order is ascending
             }
         }
     }
@@ -822,7 +838,9 @@ pub enum ReadError {
 /// VCF's reference POS via `Haplotype::hap_position_for`). `bottom_strand`
 /// selects which bitmap and offset to use: `false` → top at `hap_top_c_pos`;
 /// `true` → bottom at `hap_top_c_pos + 1`. Returns an error if `bit_str`
-/// contains any character other than `'0'`, `'1'`, or `'.'`.
+/// contains any character other than `'0'`, `'1'`, or `'.'`, or is `'1'`
+/// where the haplotype has no CpG on that strand (e.g. a variant removed
+/// it), which no truth call could use.
 fn apply_standalone_bit(
     tables: &mut [crate::meth::MethylationTable],
     hi: usize,
@@ -830,9 +848,22 @@ fn apply_standalone_bit(
     bit_str: &str,
     bottom_strand: bool,
     pos_1based: u32,
+    line_no: usize,
 ) -> Result<(), ReadError> {
     match bit_str {
         "1" => {
+            let strand_c = hap_top_c_pos + usize::from(bottom_strand);
+            #[expect(clippy::cast_possible_truncation, reason = "haplotype length fits in u32")]
+            if tables[hi].call(strand_c as u32, bottom_strand).is_none() {
+                return Err(ReadError::MalformedRecord {
+                    line: line_no,
+                    message: format!(
+                        "{} is 1 for haplotype {hi} at POS {pos_1based}, but that \
+                         haplotype has no CpG there",
+                        if bottom_strand { "MB" } else { "MT" }
+                    ),
+                });
+            }
             if bottom_strand {
                 tables[hi].set_bottom(hap_top_c_pos + 1, true);
             } else {
@@ -948,7 +979,8 @@ fn apply_variant_bits(
 /// than `'0'` or `'1'`. Returns [`ReadError::PloidyEntryCountMismatch`] if a
 /// record's `MT` or `MB` field does not contain exactly one `|`-separated
 /// entry per haplotype. Returns [`ReadError::MalformedRecord`] if a line
-/// cannot be parsed at all.
+/// cannot be parsed at all, including a methylated `1` where the
+/// haplotype has no CpG on that strand.
 pub fn read_contig_methylation(
     vcf_bytes: &[u8],
     chrom: &str,
@@ -956,7 +988,35 @@ pub fn read_contig_methylation(
     variants: &[VariantRecord],
     sample_ploidy: usize,
 ) -> Result<crate::meth::ContigMethylation, ReadError> {
-    use crate::meth::{ContigMethylation, MethylationTable};
+    let reference_cpgs = crate::meth::find_reference_cpgs(reference).into();
+    read_contig_methylation_with_cpgs(
+        vcf_bytes,
+        chrom,
+        reference,
+        &reference_cpgs,
+        variants,
+        sample_ploidy,
+    )
+}
+
+/// [`read_contig_methylation`] for a caller that has already found the
+/// reference's CpGs: `reference_cpgs` must be
+/// [`crate::meth::find_reference_cpgs`] of `reference`. Haplotypes without
+/// variants share it as their CpG list, so `simulate` scans each contig once.
+pub(crate) fn read_contig_methylation_with_cpgs(
+    vcf_bytes: &[u8],
+    chrom: &str,
+    reference: &[u8],
+    reference_cpgs: &std::sync::Arc<[u32]>,
+    variants: &[VariantRecord],
+    sample_ploidy: usize,
+) -> Result<crate::meth::ContigMethylation, ReadError> {
+    use crate::meth::ContigMethylation;
+
+    debug_assert!(
+        **reference_cpgs == *crate::meth::find_reference_cpgs(reference),
+        "reference_cpgs must be the reference's CpGs"
+    );
 
     // One canonical haplotype build per contig (same `(seed=0)` contract
     // `write_contig` uses), shared with the offset table below.
@@ -966,23 +1026,26 @@ pub fn read_contig_methylation(
     // triploid samples.
     let haplotypes = build_methylation_haplotypes(variants, sample_ploidy);
 
-    // Build empty per-haplotype tables sized to each haplotype's materialized
-    // length. When there are no variants, every haplotype is the reference.
-    let mut tables: Vec<MethylationTable> = if haplotypes.is_empty() {
-        (0..sample_ploidy).map(|_| MethylationTable::with_len(reference.len())).collect()
-    } else {
-        #[expect(clippy::cast_possible_truncation, reason = "reference length fits in u32")]
-        let ref_len_u32 = reference.len() as u32;
-        haplotypes
-            .iter()
-            .map(|hap| MethylationTable::with_len(hap.hap_position_for(ref_len_u32) as usize))
-            .collect()
-    };
-
     // Pre-compute per-variant, per-haplotype absolute CpG hap-coords using
     // the haplotype slice we just built — same `(seed=0)` contract.
-    let var_hap_coords =
-        per_variant_per_hap_cpg_offsets_with_haplotypes(reference, variants, &haplotypes);
+    let mut haplotype_cpgs = Vec::new();
+    let var_hap_coords = per_variant_per_hap_cpg_offsets_with_haplotypes(
+        reference,
+        variants,
+        &haplotypes,
+        Some(&mut haplotype_cpgs),
+    );
+
+    // Build empty per-haplotype tables sized to each haplotype's materialized
+    // length, each carrying its haplotype's CpGs. When there are no variants,
+    // every haplotype is the reference.
+    let mut tables = haplotype_tables(
+        &haplotypes,
+        reference.len(),
+        reference_cpgs,
+        sample_ploidy,
+        haplotype_cpgs,
+    );
 
     // Pre-build a composite `(POS, REF, ALT, GT)` → variant index map for
     // O(1) lookups in `apply_variant_record`. Keying by POS alone collapses
@@ -1066,6 +1129,43 @@ pub fn read_contig_methylation(
     Ok(ContigMethylation::from_tables(tables))
 }
 
+/// One empty table per haplotype, sized to the haplotype and carrying its
+/// CpGs in haplotype coordinates, so a read is called only where its
+/// haplotype has a CpG. `haplotype_cpgs` holds each haplotype's CpGs, indexed
+/// by [`crate::haplotype::Haplotype::allele_index`], as
+/// [`per_variant_per_hap_cpg_offsets_with_haplotypes`] finds them in the
+/// haplotype's own sequence; haplotypes without variants share
+/// `reference_cpgs` instead, and with no haplotypes there are `sample_ploidy`
+/// reference tables.
+fn haplotype_tables(
+    haplotypes: &[crate::haplotype::Haplotype],
+    reference_len: usize,
+    reference_cpgs: &std::sync::Arc<[u32]>,
+    sample_ploidy: usize,
+    mut haplotype_cpgs: Vec<Vec<u32>>,
+) -> Vec<crate::meth::MethylationTable> {
+    use std::sync::Arc;
+
+    use crate::meth::MethylationTable;
+
+    let reference_table = || MethylationTable::with_cpgs(reference_len, Arc::clone(reference_cpgs));
+    if haplotypes.is_empty() {
+        return (0..sample_ploidy).map(|_| reference_table()).collect();
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "reference length fits in u32")]
+    let ref_len = reference_len as u32;
+    haplotypes
+        .iter()
+        .map(|hap| match haplotype_cpgs.get_mut(hap.allele_index()) {
+            Some(cpgs) if !hap.is_reference() => MethylationTable::with_cpgs(
+                hap.hap_position_for(ref_len) as usize,
+                std::mem::take(cpgs).into(),
+            ),
+            _ => reference_table(),
+        })
+        .collect()
+}
+
 /// Process one standalone (`ALT='.'`) methylation record, updating `tables`
 /// in place. `pos_1based` is the 1-based VCF POS. `haplotypes` carries the
 /// per-haplotype variant layout so the reference-coordinate POS can be
@@ -1117,12 +1217,12 @@ fn apply_standalone_record(
     for (hi, &bit_str) in top_parts.iter().enumerate() {
         let hap_top_c_pos =
             haplotypes.get(hi).map_or(ref_pos, |h| h.hap_position_for(ref_pos)) as usize;
-        apply_standalone_bit(tables, hi, hap_top_c_pos, bit_str, false, pos_1based)?;
+        apply_standalone_bit(tables, hi, hap_top_c_pos, bit_str, false, pos_1based, line_no)?;
     }
     for (hi, &bit_str) in bot_parts.iter().enumerate() {
         let hap_top_c_pos =
             haplotypes.get(hi).map_or(ref_pos, |h| h.hap_position_for(ref_pos)) as usize;
-        apply_standalone_bit(tables, hi, hap_top_c_pos, bit_str, true, pos_1based)?;
+        apply_standalone_bit(tables, hi, hap_top_c_pos, bit_str, true, pos_1based, line_no)?;
     }
     Ok(())
 }
@@ -1436,15 +1536,55 @@ pub fn load_contig_methylation_from_records(
     variants: &[crate::vcf::genotype::VariantRecord],
     sample_ploidy: usize,
 ) -> anyhow::Result<Option<crate::meth::ContigMethylation>> {
+    let reference_cpgs = crate::meth::find_reference_cpgs(reference).into();
+    load_contig_methylation_with_cpgs(
+        records,
+        contig_name,
+        reference,
+        &reference_cpgs,
+        variants,
+        sample_ploidy,
+    )
+}
+
+/// [`load_contig_methylation_from_records`] for a caller that has already
+/// found the reference's CpGs: `reference_cpgs` must be
+/// [`crate::meth::find_reference_cpgs`] of `reference`.
+///
+/// # Errors
+///
+/// Returns an error if [`read_contig_methylation`] rejects a record.
+pub(crate) fn load_contig_methylation_with_cpgs(
+    records: &MethylationVcfRecords,
+    contig_name: &str,
+    reference: &[u8],
+    reference_cpgs: &std::sync::Arc<[u32]>,
+    variants: &[crate::vcf::genotype::VariantRecord],
+    sample_ploidy: usize,
+) -> anyhow::Result<Option<crate::meth::ContigMethylation>> {
     if !records.has_mt_mb {
         return Ok(None);
     }
     let empty: Vec<u8> = Vec::new();
     let bytes = records.per_contig.get(contig_name).unwrap_or(&empty);
-    let cm = read_contig_methylation(bytes, contig_name, reference, variants, sample_ploidy)
-        .map_err(|e| anyhow::anyhow!("failed to parse MT/MB for {contig_name}: {e}"))?;
+    let cm = read_contig_methylation_with_cpgs(
+        bytes,
+        contig_name,
+        reference,
+        reference_cpgs,
+        variants,
+        sample_ploidy,
+    )
+    .map_err(|e| anyhow::anyhow!("failed to parse MT/MB for {contig_name}: {e}"))?;
     log::debug!("Loaded methylation truth for {contig_name} from VCF MT/MB");
     Ok(Some(cm))
+}
+
+/// The reference CpGs of `reference`, as [`haplotype_tables`] takes them.
+/// Test-only.
+#[cfg(test)]
+fn reference_cpgs_of(reference: &[u8]) -> std::sync::Arc<[u32]> {
+    crate::meth::find_reference_cpgs(reference).into()
 }
 
 #[cfg(test)]
@@ -1590,7 +1730,7 @@ mod fuzz_tests {
     use rand::rngs::SmallRng;
 
     use super::{read_contig_methylation, write_contig};
-    use crate::haplotype::build_haplotypes;
+    use crate::haplotype::{Haplotype, build_haplotypes};
     use crate::meth::{ContigMethylation, MethylationTable};
     use crate::vcf::genotype::{Genotype, VariantRecord};
 
@@ -1621,6 +1761,31 @@ mod fuzz_tests {
         }
     }
 
+    /// Asserts that each read-back table makes a call exactly where its
+    /// haplotype's own sequence has a CpG on that strand: the C of an
+    /// uppercase `CG` on the top strand, its G on the bottom.
+    fn assert_haplotype_cpgs(
+        cm_out: &ContigMethylation,
+        haplotypes: &[Haplotype],
+        reference: &[u8],
+    ) {
+        #[expect(clippy::cast_possible_truncation, reason = "reference length fits u32")]
+        let ref_len = reference.len() as u32;
+        for (hi, hap) in haplotypes.iter().enumerate() {
+            let len = hap.hap_position_for(ref_len) as usize;
+            let (bases, _, _) = hap.extract_fragment(reference, 0, len);
+            let table = cm_out.table_for(hi);
+            for p in 0..bases.len() {
+                let is_cpg_c = bases[p] == b'C' && bases.get(p + 1) == Some(&b'G');
+                let is_cpg_g = p > 0 && bases[p - 1] == b'C' && bases[p] == b'G';
+                #[expect(clippy::cast_possible_truncation, reason = "hap length fits u32")]
+                let pos = p as u32;
+                assert_eq!(table.call(pos, false).is_some(), is_cpg_c, "hap {hi} top at {p}");
+                assert_eq!(table.call(pos, true).is_some(), is_cpg_g, "hap {hi} bottom at {p}");
+            }
+        }
+    }
+
     #[test]
     fn roundtrip_random_bitmap_no_variants() {
         let mut rng = SmallRng::seed_from_u64(42);
@@ -1629,8 +1794,8 @@ mod fuzz_tests {
             (0..10_000).map(|_| b"ACGT"[rng.random_range(0..4usize)]).collect();
 
         // Set random methylation on two diploid haplotypes at every CpG.
-        let mut h0 = MethylationTable::with_len(reference.len());
-        let mut h1 = MethylationTable::with_len(reference.len());
+        let mut h0 = MethylationTable::empty(reference.len());
+        let mut h1 = MethylationTable::empty(reference.len());
         for i in 0..reference.len() - 1 {
             if reference[i] == b'C' && reference[i + 1] == b'G' {
                 h0.set_top(i, rng.random_bool(0.7));
@@ -1741,7 +1906,7 @@ mod fuzz_tests {
                 let cap = len;
                 let (hap_bases, _ref_positions, _hap_start) =
                     hap.extract_fragment(&reference, 0, cap);
-                let mut table = MethylationTable::with_len(len);
+                let mut table = MethylationTable::empty(len);
                 for i in 0..hap_bases.len().saturating_sub(1) {
                     let c0 = hap_bases[i].to_ascii_uppercase();
                     let c1 = hap_bases[i + 1].to_ascii_uppercase();
@@ -1762,6 +1927,7 @@ mod fuzz_tests {
         let cm_out = read_contig_methylation(&buf, "chr1", &reference, &variants, 2).unwrap();
 
         assert_methylation_eq(&cm_in, &cm_out, &hap_lengths);
+        assert_haplotype_cpgs(&cm_out, &haplotypes, &reference);
     }
 
     #[test]
@@ -1813,7 +1979,7 @@ mod fuzz_tests {
             .map(|(hap, &len)| {
                 let (hap_bases, _ref_positions, _hap_start) =
                     hap.extract_fragment(&reference, 0, len);
-                let mut table = MethylationTable::with_len(len);
+                let mut table = MethylationTable::empty(len);
                 for i in 0..hap_bases.len().saturating_sub(1) {
                     if hap_bases[i].eq_ignore_ascii_case(&b'C')
                         && hap_bases[i + 1].eq_ignore_ascii_case(&b'G')
@@ -1834,6 +2000,7 @@ mod fuzz_tests {
         let cm_out = read_contig_methylation(&buf, "chr1", &reference, &variants, 3).unwrap();
 
         assert_methylation_eq(&cm_in, &cm_out, &hap_lengths);
+        assert_haplotype_cpgs(&cm_out, &haplotypes, &reference);
     }
 
     #[test]
@@ -1876,7 +2043,7 @@ mod fuzz_tests {
             .map(|(hap, &len)| {
                 let (hap_bases, _ref_positions, _hap_start) =
                     hap.extract_fragment(&reference, 0, len);
-                let mut table = MethylationTable::with_len(len);
+                let mut table = MethylationTable::empty(len);
                 for i in 0..hap_bases.len().saturating_sub(1) {
                     if hap_bases[i].eq_ignore_ascii_case(&b'C')
                         && hap_bases[i + 1].eq_ignore_ascii_case(&b'G')
@@ -1901,6 +2068,7 @@ mod fuzz_tests {
         let cm_out = read_contig_methylation(&buf, "chr1", &reference, &variants, 2).unwrap();
 
         assert_methylation_eq(&cm_in, &cm_out, &hap_lengths);
+        assert_haplotype_cpgs(&cm_out, &haplotypes, &reference);
 
         // Independent positive check: the wrong-path code would write hap
         // 1's first standalone CpG bit at hap-coord 6 (treating ref_pos as
@@ -2037,6 +2205,43 @@ mod reader_error_tests {
             matches!(err, ReadError::MalformedRecord { .. }),
             "expected MalformedRecord, got {err:?}"
         );
+    }
+
+    /// A heterozygous C>T SNP at the C of the CpG at 0-based 2 of `AACGTT`,
+    /// on the second haplotype.
+    fn snp_at_cpg_c_on_second_haplotype() -> Vec<VariantRecord> {
+        vec![VariantRecord {
+            position: 2,
+            ref_allele: b"C".to_vec(),
+            alt_alleles: vec![b"T".to_vec()],
+            genotype: Genotype::parse("0|1").unwrap(),
+        }]
+    }
+
+    #[test]
+    fn standalone_mt_one_on_a_haplotype_without_the_cpg_is_rejected() {
+        let buf = b"chr1\t3\t.\tC\t.\t.\t.\t.\tMT:MB\t1|1:0|0\n";
+        let variants = snp_at_cpg_c_on_second_haplotype();
+        let err = read_contig_methylation(buf, "chr1", b"AACGTT", &variants, 2).unwrap_err();
+        assert!(matches!(err, ReadError::MalformedRecord { line: 1, .. }), "got {err:?}");
+        assert!(format!("{err}").contains("MT is 1 for haplotype 1"), "got {err}");
+    }
+
+    #[test]
+    fn standalone_mb_one_on_a_haplotype_without_the_cpg_is_rejected() {
+        let buf = b"chr1\t3\t.\tC\t.\t.\t.\t.\tMT:MB\t0|0:1|1\n";
+        let variants = snp_at_cpg_c_on_second_haplotype();
+        let err = read_contig_methylation(buf, "chr1", b"AACGTT", &variants, 2).unwrap_err();
+        assert!(format!("{err}").contains("MB is 1 for haplotype 1"), "got {err}");
+    }
+
+    #[test]
+    fn standalone_one_on_the_haplotype_that_keeps_the_cpg_is_accepted() {
+        let buf = b"chr1\t3\t.\tC\t.\t.\t.\t.\tMT:MB\t1|0:1|0\n";
+        let variants = snp_at_cpg_c_on_second_haplotype();
+        let cm = read_contig_methylation(buf, "chr1", b"AACGTT", &variants, 2).unwrap();
+        assert_eq!(cm.table_for(0).call(2, false), Some(true));
+        assert_eq!(cm.table_for(0).call(3, true), Some(true));
     }
 
     #[test]
@@ -2193,10 +2398,10 @@ mod reader_error_tests {
         // ref pos 1 → hap-coord 1, the inserted `CG` sits at hap-coords 2
         // and 3). Hap 1 has its CpG (from variant B) UNmethylated. The
         // asymmetry is what catches a wrong-variant route on read.
-        let mut h0 = MethylationTable::with_len(reference.len() + 2);
+        let mut h0 = MethylationTable::empty(reference.len() + 2);
         h0.set_top(2, true);
         h0.set_bottom(3, true);
-        let h1 = MethylationTable::with_len(reference.len() + 2);
+        let h1 = MethylationTable::empty(reference.len() + 2);
         let cm_in = ContigMethylation::from_tables(vec![h0, h1]);
 
         let mut buf = Vec::new();
@@ -2225,7 +2430,7 @@ mod reader_error_tests {
         // `sample_ploidy = 1` explicitly the way `run_simulation` /
         // `methylate::execute` would after the global resolution step.
         let reference = b"ACGT"; // single CpG at pos 1
-        let cm = ContigMethylation::from_tables(vec![MethylationTable::with_len(4)]);
+        let cm = ContigMethylation::from_tables(vec![MethylationTable::empty(4)]);
         let mut buf = Vec::new();
         write_contig(&mut Cursor::new(&mut buf), "chr1", reference, &[], &cm, 1).unwrap();
         let s = String::from_utf8(buf).unwrap();
@@ -2346,5 +2551,156 @@ mod record_probe_tests {
         // Must return false without erroring: the header lacked MT/MB, so we
         // bail at the `#CHROM` line before touching the 0xFF block.
         assert!(!vcf_has_mt_mb_records(f.path()).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod haplotype_cpg_tests {
+    //! Which reference CpGs a haplotype still has, per strand, after
+    //! [`haplotype_tables`] records each haplotype's own CpGs.
+
+    use super::{
+        build_methylation_haplotypes, haplotype_tables,
+        per_variant_per_hap_cpg_offsets_with_haplotypes,
+    };
+    use crate::haplotype::Haplotype;
+    use crate::meth::MethylationTable;
+    use crate::vcf::genotype::{Genotype, VariantRecord};
+
+    /// The tables and haplotypes for one variant (`pos` 0-based) on
+    /// `reference` with genotype `gt`.
+    fn with_variant(
+        reference: &[u8],
+        pos: u32,
+        ref_allele: &str,
+        alt: &str,
+        gt: &str,
+    ) -> (Vec<MethylationTable>, Vec<Haplotype>) {
+        let variant = VariantRecord {
+            position: pos,
+            ref_allele: ref_allele.as_bytes().to_vec(),
+            alt_alleles: vec![alt.as_bytes().to_vec()],
+            genotype: Genotype::parse(gt).unwrap(),
+        };
+        let variants = [variant];
+        let haplotypes = build_methylation_haplotypes(&variants, 2);
+        let mut cpgs = Vec::new();
+        per_variant_per_hap_cpg_offsets_with_haplotypes(
+            reference,
+            &variants,
+            &haplotypes,
+            Some(&mut cpgs),
+        );
+        (
+            haplotype_tables(
+                &haplotypes,
+                reference.len(),
+                &super::reference_cpgs_of(reference),
+                2,
+                cpgs,
+            ),
+            haplotypes,
+        )
+    }
+
+    /// The table for one homozygous variant (`pos` 0-based) on `reference`,
+    /// and its haplotype.
+    fn hom(
+        reference: &[u8],
+        pos: u32,
+        ref_allele: &str,
+        alt: &str,
+    ) -> (MethylationTable, Haplotype) {
+        let (mut tables, haplotypes) = with_variant(reference, pos, ref_allele, alt, "1|1");
+        (tables.swap_remove(0), haplotypes.into_iter().next().unwrap())
+    }
+
+    /// The truth call a read from the given strand makes at reference
+    /// position `ref_pos` (the CpG's C on the top strand, its G on the
+    /// bottom), or `None` without a CpG on the haplotype there.
+    fn call(table: &MethylationTable, hap: &Haplotype, ref_pos: u32, bottom: bool) -> Option<bool> {
+        table.call(hap.hap_position_for(ref_pos), bottom)
+    }
+
+    #[test]
+    fn test_reference_haplotype_keeps_every_cpg() {
+        let tables =
+            haplotype_tables(&[], 8, &super::reference_cpgs_of(b"ACGTACGT"), 2, Vec::new());
+        assert_eq!(tables[1].call(1, false), Some(false));
+        assert_eq!(tables[1].call(2, true), Some(false));
+        assert_eq!(tables[1].call(2, false), None);
+    }
+
+    /// A heterozygous C>T SNP at a CpG's C with genotype `gt` removes the
+    /// CpG from haplotype `alt_hap` only.
+    fn assert_heterozygous_snp_removes_the_cpg_on(gt: &str, alt_hap: usize) {
+        let (tables, haplotypes) = with_variant(b"AACGTT", 2, "C", "T", gt);
+        let ref_hap = 1 - alt_hap;
+        assert_eq!(call(&tables[alt_hap], &haplotypes[alt_hap], 2, false), None);
+        assert_eq!(call(&tables[alt_hap], &haplotypes[alt_hap], 3, true), None);
+        assert_eq!(call(&tables[ref_hap], &haplotypes[ref_hap], 2, false), Some(false));
+        assert_eq!(call(&tables[ref_hap], &haplotypes[ref_hap], 3, true), Some(false));
+    }
+
+    #[test]
+    fn test_heterozygous_snp_on_the_second_haplotype_removes_only_its_cpg() {
+        assert_heterozygous_snp_removes_the_cpg_on("0|1", 1);
+    }
+
+    #[test]
+    fn test_heterozygous_snp_on_the_first_haplotype_removes_only_its_cpg() {
+        assert_heterozygous_snp_removes_the_cpg_on("1|0", 0);
+    }
+
+    #[test]
+    fn test_snp_at_the_c_removes_the_cpg_on_both_strands() {
+        let (table, hap) = hom(b"AACGTT", 2, "C", "T");
+        assert_eq!(call(&table, &hap, 2, false), None);
+        assert_eq!(call(&table, &hap, 3, true), None);
+    }
+
+    #[test]
+    fn test_snp_at_the_g_removes_the_cpg_on_both_strands() {
+        let (table, hap) = hom(b"AACGTT", 3, "G", "A");
+        assert_eq!(call(&table, &hap, 2, false), None);
+        assert_eq!(call(&table, &hap, 3, true), None);
+    }
+
+    #[test]
+    fn test_deleting_one_c_of_a_cc_keeps_the_cpg() {
+        // ATCCGAT with the C at 3 deleted is ATCGAT: the G at 4 still follows
+        // a C, however the deletion is written.
+        let (table, hap) = hom(b"ATCCGAT", 2, "CC", "C");
+        assert_eq!(call(&table, &hap, 4, true), Some(false));
+        let (table, hap) = hom(b"ATCCGAT", 1, "TC", "T");
+        assert_eq!(call(&table, &hap, 4, true), Some(false));
+    }
+
+    #[test]
+    fn test_call_finds_the_cpg_kept_by_a_substitution() {
+        // AACGA with AC>TC at 1 is ATCGA. This checks the lookup only: the
+        // golden BAM aligns a multi-base substitution as an insertion and a
+        // deletion, so reads give its bases no reference position to call.
+        let (table, hap) = hom(b"AACGA", 1, "AC", "TC");
+        assert_eq!(call(&table, &hap, 2, false), Some(false));
+        assert_eq!(call(&table, &hap, 3, true), Some(false));
+    }
+
+    #[test]
+    fn test_insertion_of_a_g_after_the_c_keeps_only_the_top_strand_cpg() {
+        // ACGT with C>CGA at 1 is ACGAGT: the C at 1 is followed by the
+        // inserted G, but the reference G now follows an A.
+        let (table, hap) = hom(b"ACGT", 1, "C", "CGA");
+        assert_eq!(call(&table, &hap, 1, false), Some(false));
+        assert_eq!(call(&table, &hap, 2, true), None);
+    }
+
+    #[test]
+    fn test_insertion_ending_in_a_c_moves_the_cpg_onto_the_reference_g() {
+        // ACGT with C>CAC at 1 is ACACGT: the reference C at 1 is followed by
+        // an A, and the reference G follows the inserted C.
+        let (table, hap) = hom(b"ACGT", 1, "C", "CAC");
+        assert_eq!(call(&table, &hap, 1, false), None);
+        assert_eq!(call(&table, &hap, 2, true), Some(false));
     }
 }

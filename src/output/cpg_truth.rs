@@ -25,11 +25,15 @@
 //!   `(p, p+1)`) whose strand-specific C is covered by the mate's genomic
 //!   span:
 //!     - **CT (top-strand-derived) fragments** carry top-strand chemistry;
-//!       the call is `top[hap_pos_for(p)]`.
+//!       the call is `call(hap_pos_for(p), top)`.
 //!     - **GA (bottom-strand-derived) fragments** carry bottom-strand
-//!       chemistry; the call is `bottom[hap_pos_for(p+1)]`.
-//! - The call increments `n_methylated` (bit set) or `n_unmethylated` (bit
-//!   clear).
+//!       chemistry; the call is `call(hap_pos_for(p+1), bottom)`.
+//! - `MethylationTable::call` reads the strand's methylation bit where the
+//!   fragment's haplotype has a CpG on that strand, and makes no call where
+//!   it has none, e.g. where a variant removed the reference CpG; the golden
+//!   BAM's `YM:Z` follows the same rule. A call increments `n_methylated`
+//!   (bit set) or `n_unmethylated` (bit clear). A row's two strands can therefore come from different
+//!   haplotype CpGs where an indel moves a CpG onto one of its bases.
 //!
 //! Both R1 and R2 of a directional pair derive from the same source-strand
 //! chemistry. When both mates cover the same CpG site (the genomic overlap
@@ -149,7 +153,11 @@ impl CpgTruthTally {
                 continue;
             }
             let hap_pos = haplotype.hap_position_for(covered_pos);
-            let is_meth = table.is_methylated(hap_pos, !is_forward_fragment);
+            // No call where the haplotype has no CpG here, e.g. a variant
+            // removed this reference CpG, as in the golden BAM's YM:Z.
+            let Some(is_meth) = table.call(hap_pos, !is_forward_fragment) else {
+                continue;
+            };
             let entry = self.counts.entry((contig_idx, site_p)).or_insert((0, 0));
             if is_meth {
                 entry.0 = entry.0.saturating_add(1);
@@ -212,11 +220,18 @@ mod tests {
     use crate::haplotype::build_haplotypes;
     use crate::meth::{ContigMethylation, MethylationTable};
 
+    /// An empty table of `len` bases whose haplotype is `ACGT` repeated, with
+    /// CpGs at 1, 5, 9, ...
+    fn acgt_table(len: usize) -> MethylationTable {
+        #[expect(clippy::cast_possible_truncation, reason = "test lengths are tiny")]
+        MethylationTable::with_cpgs(len, (1..len as u32).step_by(4).collect())
+    }
+
     /// Build a single-haplotype `ContigMethylation` with a manually-set
     /// bitmap, for tests that need precise control over the methylation
     /// state without depending on `from_haplotypes`'s RNG.
     fn cm_with_top(top_meth_positions: &[u32], len: usize) -> ContigMethylation {
-        let mut table = MethylationTable::empty(len);
+        let mut table = acgt_table(len);
         for &p in top_meth_positions {
             table.set_top(p as usize, true);
         }
@@ -224,7 +239,7 @@ mod tests {
     }
 
     fn cm_with_bottom(bottom_meth_positions: &[u32], len: usize) -> ContigMethylation {
-        let mut table = MethylationTable::empty(len);
+        let mut table = acgt_table(len);
         for &p in bottom_meth_positions {
             table.set_bottom(p as usize, true);
         }
@@ -235,6 +250,22 @@ mod tests {
     fn ref_haplotype() -> crate::haplotype::Haplotype {
         let haps = build_haplotypes(&[], 1, &mut SmallRng::seed_from_u64(0));
         haps.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn test_record_mate_skips_a_cpg_the_haplotype_lacks() {
+        // The table's haplotype has a CpG at 5 but not at 1 (a variant
+        // removed it), so only 5 is called, on both strands.
+        let table = MethylationTable::with_cpgs(7, std::sync::Arc::from([5]));
+        let cm = ContigMethylation::from_tables(vec![table]);
+        let hap = ref_haplotype();
+        let mate_positions: Vec<u32> = (0u32..7).collect();
+        let mut tally = CpgTruthTally::new();
+        tally.record_mate(0, &mate_positions, &[1, 5], &cm, &hap, 0, true);
+        tally.record_mate(0, &mate_positions, &[1, 5], &cm, &hap, 0, false);
+
+        assert_eq!(tally.get(0, 1), None);
+        assert_eq!(tally.get(0, 5), Some((0, 2)));
     }
 
     #[test]

@@ -12,17 +12,19 @@
 //! * `YM:Z` -- holodeck-specific, truth-derived methylation call string.
 //!   Same shape as `XM:Z` but the methylated/unmethylated decision comes
 //!   from the per-haplotype methylation bitmap rather than from the
-//!   observed read base. `YM == XM` for runs with zero errors; they
+//!   observed read base. `YM == XM` for runs with zero errors wherever
+//!   the read's haplotype has the reference's CpGs; `YM` is `.` at a
+//!   reference CpG a variant removed from the haplotype, where `XM` still
+//!   calls from the reference context. They also
 //!   diverge when a sequencing error perturbs a cytosine -- e.g. a
 //!   `C → A` error at a methylated CpG yields `XM = '.'` (mismatch, not a
 //!   recognised methylation event) but `YM = 'Z'` (truth says
 //!   methylated). When invoked via [`populate_pair_call_tags`] (the
 //!   standard simulator path), Holodeck only stores CpG methylation
-//!   truth, so the closure short-circuits to `false` for CHG/CHH and
-//!   those contexts are always lowercase in `YM`. Direct callers of
-//!   [`compute_call_tags`] that pass a closure returning `true` for
-//!   non-CpG contexts will see uppercase `X`/`H` for those positions —
-//!   that's a library-level escape hatch, not the simulator default.
+//!   truth, so CHG/CHH contexts are lowercase in `YM`, except where a
+//!   variant makes the reference CHG/CHH cytosine part of a CpG on the
+//!   read's haplotype: `YM` then carries that CpG's call in the
+//!   reference context's letter (`X`/`H` when methylated), as `XM` does.
 //!
 //! * `NM:i` -- Bismark-style edit distance: mismatches against the
 //!   *unconverted* reference, with bisulfite-allowed events suppressed
@@ -175,12 +177,21 @@ pub struct CallTags {
 /// * [`MethylationMode::Taps`] -- the inverse: preserved cytosines are
 ///   unmethylated; converted cytosines are methylated.
 ///
-/// `is_methylated_at_ref` is a closure that, given a 0-based reference
-/// position, returns whether that position's read-strand cytosine is
-/// methylated according to the haplotype's truth bitmap. Always called
-/// with positions where [`classify_context`] returned `Some`. Holodeck's
-/// methylation model only stores state for CpG sites, so the closure
-/// can short-circuit to `false` for CHG/CHH inputs.
+/// `truth_call_at_ref` is a closure that, given a 0-based reference
+/// position and whether the reference has a CpG there on the read's strand,
+/// returns the truth call for that position's read-strand cytosine:
+/// `Some(methylated)` where the read's haplotype has a CpG there, `None`
+/// where it has none (e.g. a variant removed the reference CpG). Always
+/// called with positions where [`classify_context`] returned `Some`. At a
+/// reference CpG, `None` makes `YM` `.`: the haplotype has no CpG to call.
+/// At CHG/CHH, `None` and `Some(false)` are both unmethylated, so the
+/// closure need not tell them apart there; `Some(true)` means a variant put
+/// the reference cytosine in a methylated CpG on the haplotype. `XM` is
+/// unaffected; it calls from the reference context and the observed base, as
+/// a reference-based caller does. Calls follow the read's alignment to the
+/// reference, so next to an indel the reference position that carries a call
+/// can depend on how the indel is written (e.g. deleting either C of `CCG`
+/// keeps the bottom-strand CpG, called at the reference G).
 ///
 /// # Panics
 ///
@@ -201,7 +212,7 @@ pub fn compute_call_tags(
     ref_aln_start_0: u32,
     is_top_strand: bool,
     methylation_mode: MethylationMode,
-    is_methylated_at_ref: impl Fn(u32) -> bool,
+    truth_call_at_ref: impl Fn(u32, bool) -> Option<bool>,
 ) -> CallTags {
     let mut xm: Vec<u8> = Vec::with_capacity(seq_genomic.len());
     let mut ym: Vec<u8> = Vec::with_capacity(seq_genomic.len());
@@ -257,10 +268,10 @@ pub fn compute_call_tags(
                                 reason = "ref_idx + k bounded by contig length"
                             )]
                             let abs_ref_pos = (ref_idx + k) as u32;
-                            if is_methylated_at_ref(abs_ref_pos) {
-                                ctx.methylated()
-                            } else {
-                                ctx.unmethylated()
+                            match truth_call_at_ref(abs_ref_pos, ctx == CpgContext::Cpg) {
+                                Some(true) => ctx.methylated(),
+                                None if ctx == CpgContext::Cpg => b'.',
+                                Some(false) | None => ctx.unmethylated(),
                             }
                         }
                         None => b'.',
@@ -383,9 +394,15 @@ fn compute_one_mate(
         ref_aln_start_0,
         is_top_strand,
         methylation_mode,
-        |ref_pos| {
+        |ref_pos, is_reference_cpg| {
             let hap_pos = haplotype.hap_position_for(ref_pos);
-            methylation_table.is_methylated(hap_pos, is_negative_strand)
+            if is_reference_cpg {
+                methylation_table.call(hap_pos, is_negative_strand)
+            } else {
+                // Unmethylated is lowercase whether or not the haplotype has a
+                // CpG here, so only a methylated one needs answering.
+                methylation_table.is_methylated(hap_pos, is_negative_strand).then_some(true)
+            }
         },
     )
 }
@@ -450,12 +467,55 @@ mod tests {
         Cigar::from(ops.iter().map(|&(k, n)| Op::new(k, n)).collect::<Vec<_>>())
     }
 
-    fn meth_none(_: u32) -> bool {
-        false
+    #[expect(clippy::unnecessary_wraps, reason = "the shape of a truth closure")]
+    fn meth_none(_: u32, _: bool) -> Option<bool> {
+        Some(false)
     }
 
-    fn meth_all(_: u32) -> bool {
-        true
+    #[expect(clippy::unnecessary_wraps, reason = "the shape of a truth closure")]
+    fn meth_all(_: u32, _: bool) -> Option<bool> {
+        Some(true)
+    }
+
+    fn no_cpg(_: u32, _: bool) -> Option<bool> {
+        None
+    }
+
+    #[test]
+    fn test_ym_skips_a_reference_cpg_the_haplotype_lacks_top() {
+        // A C>T variant at the CpG's C: XM reads the T as an unmethylated C
+        // off the reference context; YM makes no call.
+        let cig = cigar(&[(Kind::Match, 4)]);
+        let tags =
+            compute_call_tags(b"ATGT", &cig, b"ACGT", 0, true, MethylationMode::EmSeq, no_cpg);
+        assert_eq!(tags.xm, b".z..".to_vec());
+        assert_eq!(tags.ym, b"....".to_vec());
+    }
+
+    #[test]
+    fn test_ym_skips_a_reference_cpg_the_haplotype_lacks_bottom() {
+        let cig = cigar(&[(Kind::Match, 4)]);
+        let tags =
+            compute_call_tags(b"ACGT", &cig, b"ACGT", 0, false, MethylationMode::EmSeq, no_cpg);
+        assert_eq!(tags.xm, b"..Z.".to_vec());
+        assert_eq!(tags.ym, b"....".to_vec());
+    }
+
+    #[test]
+    fn test_ym_keeps_chg_unmethylated_without_a_cpg() {
+        let cig = cigar(&[(Kind::Match, 5)]);
+        let tags =
+            compute_call_tags(b"ACAGT", &cig, b"ACAGT", 0, true, MethylationMode::EmSeq, no_cpg);
+        assert_eq!(tags.ym, b".x...".to_vec());
+    }
+
+    #[test]
+    fn test_ym_keeps_chh_unmethylated_without_a_cpg() {
+        // CHH has no CpG on any haplotype; it stays lowercase, not '.'.
+        let cig = cigar(&[(Kind::Match, 4)]);
+        let tags =
+            compute_call_tags(b"ACAT", &cig, b"ACAT", 0, true, MethylationMode::EmSeq, no_cpg);
+        assert_eq!(tags.ym, b".h..".to_vec());
     }
 
     #[test]
@@ -601,7 +661,7 @@ mod tests {
         // says: pos 1 methylated, pos 4 unmethylated). Ref "ACGTACGT" has
         // CpGs at top-pos 1 and 5.
         let cig = cigar(&[(Kind::Match, 8)]);
-        let truth = |p: u32| p == 1; // CpG@1 methylated, CpG@5 unmethylated.
+        let truth = |p: u32, _| Some(p == 1); // CpG@1 methylated, CpG@5 unmethylated.
 
         // em-seq: meth → C preserved, unmeth → T converted.
         let em_seq = b"ACGTATGT";
@@ -639,7 +699,9 @@ mod tests {
         let seq = b"AAGT";
         let cig = cigar(&[(Kind::Match, 4)]);
         let tags =
-            compute_call_tags(seq, &cig, b"ACGT", 0, true, MethylationMode::EmSeq, |p| p == 1);
+            compute_call_tags(seq, &cig, b"ACGT", 0, true, MethylationMode::EmSeq, |p, _| {
+                Some(p == 1)
+            });
         assert_eq!(tags.xm, b"....".to_vec());
         assert_eq!(tags.ym, b".Z..".to_vec());
         assert_eq!(tags.nm, 1);
@@ -737,8 +799,9 @@ mod tests {
         // non-CpG sites. We still verify the *walker* honours its closure
         // (the policy of returning false for non-CpG lives upstream).
         // This test pins the walker's behaviour: when given a methylated
-        // CHG, it emits 'X'. The CpG-only invariant is enforced by the
-        // upstream closure builder.
+        // CHG, it emits 'X'. The simulator's closure (`compute_one_mate`) is
+        // methylated there only where a variant made the cytosine part of a
+        // methylated CpG on the read's haplotype.
         let seq = b"CAG";
         let cig = cigar(&[(Kind::Match, 3)]);
         let tags = compute_call_tags(seq, &cig, b"CAG", 0, true, MethylationMode::EmSeq, meth_all);
@@ -773,7 +836,10 @@ mod tests {
             .into_iter()
             .next()
             .unwrap();
-        let table = MethylationTable::empty(reference.len());
+        let table = MethylationTable::with_cpgs(
+            reference.len(),
+            crate::meth::find_reference_cpgs(reference).into(),
+        );
 
         let read1 = SimulatedRead {
             name: "r1".to_string(),
@@ -832,8 +898,9 @@ mod tests {
         // Alignment starts at index 5 (the 'A'), 4 bases long.
         let seq = b"ACGT";
         let cig = cigar(&[(Kind::Match, 4)]);
-        let tags =
-            compute_call_tags(seq, &cig, contig, 5, true, MethylationMode::EmSeq, |p| p == 6);
+        let tags = compute_call_tags(seq, &cig, contig, 5, true, MethylationMode::EmSeq, |p, _| {
+            Some(p == 6)
+        });
         // CpG C is at ref-pos 6 → truth methylated.
         assert_eq!(tags.xm, b".Z..".to_vec());
         assert_eq!(tags.ym, b".Z..".to_vec());
