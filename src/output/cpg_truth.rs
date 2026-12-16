@@ -36,10 +36,7 @@
 //! fragment once when the mates agree; where they disagree at equal base
 //! quality (a sequencing error in one mate) it drops both.
 //!
-//! The truth makes the same call at every CpG as the golden BAM's `YM:Z`
-//! (except for a read that starts inside a multi-base alternate allele, an
-//! insertion or a multi-base substitution, whose golden-BAM CIGAR aligns the
-//! read's first base to the variant's first reference position),
+//! The truth makes the same call at every CpG as the golden BAM's `YM:Z`,
 //! including where a variant changes a CpG on the fragment's haplotype: a
 //! reference CpG whose C a variant replaced has no methylation bit set, so it
 //! is called unmethylated, and one whose C is deleted gets no call. Without
@@ -546,6 +543,28 @@ mod tests {
         tally.record_fragment(0, &frag, 8, None, &[1, 5], &cm, std::slice::from_ref(&hap));
 
         assert_eq!(tally.get(0, 1), Some((1, 0)));
+    }
+
+    #[test]
+    fn test_record_skips_the_anchor_for_a_mate_starting_inside_its_insertion() {
+        // CT fragment with two bases inserted after the C at 1. R1 reads only
+        // base 0; R2 starts on the first inserted base, so neither reads the
+        // anchor C, as in the golden BAM's leading insertion.
+        let cm = cm_with_top(&[1, 5], 9);
+        let hap = ref_haplotype();
+        let frag = Fragment {
+            bases: b"ACAAGTACG".to_vec(),
+            ref_positions: vec![0, 1, 1, 1, 2, 3, 4, 5, 6],
+            ref_start: 0,
+            hap_start: 0,
+            is_forward: true,
+            haplotype_index: 0,
+        };
+        let mut tally = CpgTruthTally::new();
+        tally.record_fragment(0, &frag, 1, Some(7), &[1, 5], &cm, std::slice::from_ref(&hap));
+
+        assert_eq!(tally.get(0, 1), None);
+        assert_eq!(tally.get(0, 5), Some((1, 0)));
     }
 
     #[test]

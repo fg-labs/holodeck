@@ -16,19 +16,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In the library, `CpgTruthTally::record_mate` is replaced by
   `record_fragment`, which takes the whole fragment and the contig's
   haplotypes.
+- `holodeck_lib::read::cigar_from_ref_positions` now takes the fragment's
+  reference positions and the mate's index range within them, in place of
+  the mate's positions, so that it can see a mate that starts inside an
+  insertion. `mate_ref_positions` is removed; `mate_genomic_range` gives the
+  range.
 
 ### Fixed
 
 - `simulate --cpg-truth-bedgraph` now matches the golden BAM's `YM:Z` calls
-  at every CpG, except for a read that starts inside a multi-base alternate
-  allele (an insertion or a multi-base substitution), where the golden BAM's
-  CIGAR aligns that read's first base to the variant's first reference
-  position. It counts each fragment once per CpG where both mates cover it
-  (it counted twice) and counts a bottom-strand read that starts on a CpG's
-  G (it skipped it). MethylDackel on the golden BAM matches the truth at
-  every CpG with no sequencing errors, full conversion and no variant at a
+  at every CpG. It counts each fragment once per CpG where both mates cover
+  it (it counted twice) and counts a bottom-strand read that starts on a
+  CpG's G (it skipped it). MethylDackel on the golden BAM matches the truth
+  at every CpG with no sequencing errors, full conversion and no variant at a
   CpG. The truth bedGraph for a given `--seed` changes accordingly; reads and
   the golden BAM do not.
+- In the golden BAM, a negative-strand read that starts inside an insertion
+  now begins with an `I` for its inserted bases and starts at the first base
+  after the insertion. Its first inserted base was given `M` at the
+  insertion's anchor (e.g. `AGTT...` as `60M` at the anchor), so it was
+  aligned to the wrong reference base and `XM`/`YM`/`NM`/`MD` read it as the
+  anchor. The read's encoded truth position moves to the same base. A read
+  that starts on the second or later base of a multi-base substitution is
+  treated the same way, as the golden BAM already aligns those bases as an
+  insertion. A read that lies entirely inside an insertion is now written
+  unmapped with MAPQ 0, placed at its mate, with the pair not proper; its
+  encoded truth position stays at the anchor.
 - `methylate --vcf` no longer slows down in proportion to the number of
   variants on a contig. Each CpG's variant lookup scanned every variant on the
   contig; it now takes constant time, so run time is close to that of

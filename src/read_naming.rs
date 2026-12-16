@@ -19,7 +19,9 @@
 pub struct TruthAlignment {
     /// Reference contig name.
     pub contig: String,
-    /// 1-based reference start position.
+    /// 1-based reference position of the read's first aligned base. A read
+    /// that lies entirely inside an insertion has none and records the
+    /// insertion's anchor base.
     pub position: u32,
     /// Whether the read is on the forward strand.
     pub is_forward: bool,

@@ -3687,3 +3687,169 @@ fn test_simulate_reproducible_ambiguity_resolution() {
     let r1_b = read_gzipped(&PathBuf::from(format!("{}.r1.fastq.gz", out_b.display())));
     assert_eq!(r1_a, r1_b, "seeded runs should be byte-identical");
 }
+
+/// Reference for the insertion tests: non-repetitive, so a misplaced base
+/// rarely matches, with a C anchor at 0-based 201 followed by an A.
+fn insertion_test_reference() -> Vec<u8> {
+    let mut seq = non_repetitive_seq(400);
+    seq[201] = b'C';
+    seq[202] = b'A';
+    seq
+}
+
+/// Simulate 40 bp reads (pairs unless `extra` says otherwise) from a
+/// homozygous insertion of `inserted` T's after 0-based 201 with no errors,
+/// and return the golden BAM's records.
+fn simulate_insertion(env: &TestEnv, inserted: usize, extra: &[&str]) -> Vec<RecordBuf> {
+    let alt = format!("C{}", "T".repeat(inserted));
+    let vcf = env.write_vcf(
+        "sample1",
+        &[("chr1", 400)],
+        &[VcfVariant {
+            chrom: "chr1",
+            pos_1based: 202,
+            ref_allele: "C",
+            alt_alleles: &[alt.as_str()],
+            gt: "1|1",
+        }],
+    );
+    let out = env.output_prefix();
+    let mut args = vec![
+        "simulate",
+        "-r",
+        env.fasta_path.to_str().unwrap(),
+        "-v",
+        vcf.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--coverage",
+        "200",
+        "--read-length",
+        "40",
+        "--fragment-mean",
+        "120",
+        "--fragment-stddev",
+        "10",
+        "--min-error-rate",
+        "0",
+        "--max-error-rate",
+        "0",
+        "--golden-bam",
+        "--seed",
+        "7",
+    ];
+    args.extend_from_slice(extra);
+    let (ok, _, stderr) = run_simulate(&args);
+    assert!(ok, "simulate failed: {stderr}");
+    read_bam_records(&PathBuf::from(format!("{}.golden.bam", out.display())))
+}
+
+/// The bases of a record's leading insertion (after any leading soft clip),
+/// in reference orientation; empty when the CIGAR does not start with one.
+fn leading_insertion_bases(record: &RecordBuf) -> Vec<u8> {
+    let mut read_pos = 0;
+    for op in record.cigar().as_ref() {
+        match op.kind() {
+            CigarKind::SoftClip => read_pos += op.len(),
+            CigarKind::Insertion => {
+                return record.sequence().as_ref()[read_pos..read_pos + op.len()].to_vec();
+            }
+            _ => break,
+        }
+    }
+    Vec::new()
+}
+
+/// A read that starts inside an insertion aligns its inserted bases as a
+/// leading `I`: every aligned base matches the reference at its position, and
+/// every leading inserted base is one of the inserted T's.
+#[test]
+fn test_golden_bam_read_starting_inside_an_insertion_has_a_leading_insertion() {
+    let reference = insertion_test_reference();
+    let env = TestEnv::new(&[("chr1", &reference)]);
+    let records = simulate_insertion(&env, 20, &[]);
+
+    let mut leading_insertions = 0;
+    for record in &records {
+        let name = record.name().map(ToString::to_string).unwrap();
+        assert!(!record.flags().is_unmapped(), "{name} is unmapped");
+        let (base_at, _, _) = read_base_map(record);
+        for (&pos, &base) in &base_at {
+            assert_eq!(base, reference[pos as usize], "{name}: base aligned to {pos}");
+        }
+        let inserted = leading_insertion_bases(record);
+        if !inserted.is_empty() {
+            leading_insertions += 1;
+            assert!(inserted.iter().all(|&b| b == b'T'), "{name}: leading insertion {inserted:?}");
+            assert_eq!(usize::from(record.alignment_start().unwrap()), 203, "{name}: start");
+        }
+    }
+    assert!(leading_insertions > 0, "expected reads that start inside the insertion");
+}
+
+/// A read that lies entirely inside an insertion has no base to align: the
+/// golden BAM writes it unmapped with MAPQ 0, placed at its mate, and the
+/// pair is not proper. Its read name keeps the insertion's anchor as its
+/// truth position.
+#[test]
+fn test_golden_bam_read_entirely_inside_an_insertion_is_unmapped() {
+    use holodeck_lib::read_naming::parse_encoded_pe_name;
+
+    let reference = insertion_test_reference();
+    let env = TestEnv::new(&[("chr1", &reference)]);
+    let records = simulate_insertion(&env, 60, &[]);
+
+    let by_name_and_end: HashMap<(String, bool), &RecordBuf> = records
+        .iter()
+        .map(|r| ((r.name().unwrap().to_string(), r.flags().is_first_segment()), r))
+        .collect();
+    let mut unmapped = 0;
+    for record in &records {
+        let name = record.name().map(ToString::to_string).unwrap();
+        let flags = record.flags();
+        let mate = by_name_and_end[&(name.clone(), !flags.is_first_segment())];
+        if flags.is_unmapped() {
+            unmapped += 1;
+            // A fragment never starts inside an insertion, so the mate aligns.
+            assert!(!mate.flags().is_unmapped(), "{name}: both mates unmapped");
+            assert!(record.cigar().as_ref().is_empty(), "{name}: CIGAR on an unmapped read");
+            assert_eq!(record.mapping_quality().map(u8::from), Some(0), "{name}: MAPQ");
+            assert!(!flags.is_properly_segmented(), "{name}: proper pair");
+            assert!(mate.flags().is_mate_unmapped(), "{name}: mate not flagged mate-unmapped");
+            assert!(!mate.flags().is_properly_segmented(), "{name}: mate in a proper pair");
+            assert_eq!(record.reference_sequence_id(), mate.reference_sequence_id(), "{name}");
+            assert_eq!(record.alignment_start(), mate.alignment_start(), "{name}: placement");
+            assert_eq!(mate.mate_alignment_start(), mate.alignment_start(), "{name}: mate PNEXT");
+            // Stored in reference orientation, the read is the inserted T's.
+            assert!(record.sequence().as_ref().iter().all(|&b| b == b'T'), "{name}: SEQ");
+            let (_, r1_truth, r2_truth) = parse_encoded_pe_name(&name).unwrap();
+            let truth = if flags.is_first_segment() { r1_truth } else { r2_truth };
+            assert_eq!(truth.position, 202, "{name}: truth position at the anchor");
+        } else {
+            let (base_at, _, _) = read_base_map(record);
+            for (&pos, &base) in &base_at {
+                assert_eq!(base, reference[pos as usize], "{name}: base aligned to {pos}");
+            }
+        }
+    }
+    assert!(unmapped > 0, "expected reads entirely inside the insertion");
+}
+
+/// A single-end read that lies entirely inside an insertion is written
+/// unmapped and unplaced, with MAPQ 0.
+#[test]
+fn test_golden_bam_single_end_read_entirely_inside_an_insertion_is_unmapped() {
+    let reference = insertion_test_reference();
+    let env = TestEnv::new(&[("chr1", &reference)]);
+    let records = simulate_insertion(&env, 60, &["--single-end"]);
+
+    let unmapped: Vec<&RecordBuf> = records.iter().filter(|r| r.flags().is_unmapped()).collect();
+    assert!(!unmapped.is_empty(), "expected reads entirely inside the insertion");
+    for record in unmapped {
+        let name = record.name().map(ToString::to_string).unwrap();
+        assert!(record.reference_sequence_id().is_none(), "{name}: RNAME");
+        assert!(record.alignment_start().is_none(), "{name}: POS");
+        assert!(record.cigar().as_ref().is_empty(), "{name}: CIGAR");
+        assert_eq!(record.mapping_quality().map(u8::from), Some(0), "{name}: MAPQ");
+    }
+}

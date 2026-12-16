@@ -16,6 +16,7 @@ use noodles::sam;
 use noodles::sam::alignment::RecordBuf;
 use noodles::sam::alignment::io::Write as AlignmentWrite;
 use noodles::sam::alignment::record::Flags;
+use noodles::sam::alignment::record::cigar::op::Kind;
 use noodles::sam::alignment::record::data::field::Tag as DataTag;
 use noodles::sam::alignment::record_buf::data::field::Value as DataValue;
 use noodles::sam::alignment::record_buf::{Cigar, QualityScores, Sequence};
@@ -111,6 +112,12 @@ impl GoldenBamWriter {
     /// flags, mate information, and CIGARs reflecting haplotype variants.
     /// For single-end data, writes one record.
     ///
+    /// A read whose CIGAR aligns no base (it lies entirely inside an
+    /// insertion) is written unmapped, with no CIGAR, MAPQ 0 and no call
+    /// tags. It is placed at its mate's position when the mate is aligned,
+    /// as the SAM specification recommends, and unplaced otherwise; the pair
+    /// is then not a proper pair.
+    ///
     /// # Errors
     /// Returns an error if writing fails.
     pub fn write_pair(&mut self, pair: &ReadPair) -> Result<()> {
@@ -120,20 +127,34 @@ impl GoldenBamWriter {
         let r1_tags = pair.methylation.as_ref().and_then(MethylationAnnotation::r1_tags);
         let r2_tags = pair.methylation.as_ref().and_then(MethylationAnnotation::r2_tags);
 
+        let r1_aligned = has_aligned_base(&pair.r1_cigar);
+        let r1_placement = r1_contig_idx.map(|idx| (idx, r1_truth.position));
+
         if let (Some(r2_truth), Some(r2), Some(r2_cigar)) =
             (&pair.r2_truth, &pair.read2, &pair.r2_cigar)
         {
             let r2_contig_idx = self.resolve_contig_index(&r2_truth.contig);
+            let r2_aligned = has_aligned_base(r2_cigar);
+            let r2_placement = r2_contig_idx.map(|idx| (idx, r2_truth.position));
+            // An unaligned mate takes its aligned mate's placement.
+            let (r1_at, r2_at) = match (r1_aligned, r2_aligned) {
+                (true, true) => (r1_placement, r2_placement),
+                (true, false) => (r1_placement, r1_placement),
+                (false, true) => (r2_placement, r2_placement),
+                (false, false) => (None, None),
+            };
+            let mut r1_flags = pe_r1_flags(r1_truth, r2_truth);
+            let mut r2_flags = pe_r2_flags(r1_truth, r2_truth);
+            mark_unaligned_mates(&mut r1_flags, &mut r2_flags, r1_aligned, r2_aligned);
 
             let r1_record = build_record(
                 &pair.read1.name,
                 &pair.read1.bases,
                 &pair.read1.qualities,
                 r1_truth,
-                r1_contig_idx,
-                pe_r1_flags(r1_truth, r2_truth),
-                r2_contig_idx,
-                Some(r2_truth.position),
+                r1_at,
+                r1_flags,
+                r2_at,
                 &pair.r1_cigar,
                 r1_tags.as_ref(),
             );
@@ -144,23 +165,25 @@ impl GoldenBamWriter {
                 &r2.bases,
                 &r2.qualities,
                 r2_truth,
-                r2_contig_idx,
-                pe_r2_flags(r1_truth, r2_truth),
-                r1_contig_idx,
-                Some(r1_truth.position),
+                r2_at,
+                r2_flags,
+                r1_at,
                 r2_cigar,
                 r2_tags.as_ref(),
             );
             self.writer.write_alignment_record(&self.header, &r2_record)?;
         } else {
+            let mut flags = se_flags(r1_truth);
+            if !r1_aligned {
+                flags |= Flags::UNMAPPED;
+            }
             let r1_record = build_record(
                 &pair.read1.name,
                 &pair.read1.bases,
                 &pair.read1.qualities,
                 r1_truth,
-                r1_contig_idx,
-                se_flags(r1_truth),
-                None,
+                r1_placement.filter(|_| r1_aligned),
+                flags,
                 None,
                 &pair.r1_cigar,
                 r1_tags.as_ref(),
@@ -214,8 +237,44 @@ fn build_header(dict: &SequenceDictionary, meta: &GoldenBamMetadata) -> Result<s
     Ok(builder.build())
 }
 
+/// Where a read sits on the reference: its contig index and 1-based start.
+type Placement = (usize, u32);
+
+/// Whether a CIGAR aligns at least one read base to the reference.
+fn has_aligned_base(cigar: &Cigar) -> bool {
+    cigar
+        .as_ref()
+        .iter()
+        .any(|op| matches!(op.kind(), Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch))
+}
+
+/// Mark each read with no aligned base `UNMAPPED`, set `MATE_UNMAPPED` on
+/// each read whose mate has none, and clear `PROPERLY_SEGMENTED` on both
+/// when either is unaligned.
+fn mark_unaligned_mates(r1: &mut Flags, r2: &mut Flags, r1_aligned: bool, r2_aligned: bool) {
+    if r1_aligned && r2_aligned {
+        return;
+    }
+    for (flags, aligned, mate_aligned) in
+        [(r1, r1_aligned, r2_aligned), (r2, r2_aligned, r1_aligned)]
+    {
+        flags.remove(Flags::PROPERLY_SEGMENTED);
+        if !aligned {
+            flags.insert(Flags::UNMAPPED);
+        }
+        if !mate_aligned {
+            flags.insert(Flags::MATE_UNMAPPED);
+        }
+    }
+}
+
 /// Build a single BAM `RecordBuf` from truth alignment data and a
 /// pre-computed CIGAR.
+///
+/// `at` and `mate_at` place the read and its mate (`None` leaves them
+/// unplaced). A read flagged unmapped gets no CIGAR, mapping quality 0 (as
+/// htsjdk requires) and no call tags (`XM`/`YM`/`NM`/`MD`). Its SEQ is stored
+/// in reference orientation like any other record with the reverse flag.
 ///
 /// BAM requires that all bases, qualities, and CIGARs are stored in the
 /// orientation of the reference (left to right).  When the
@@ -229,10 +288,9 @@ fn build_record(
     bases: &[u8],
     qualities: &[u8],
     truth: &TruthAlignment,
-    contig_idx: Option<usize>,
+    at: Option<Placement>,
     flags: Flags,
-    mate_contig_idx: Option<usize>,
-    mate_position: Option<u32>,
+    mate_at: Option<Placement>,
     cigar: &Cigar,
     methylation: Option<&MethylationRecordTags<'_>>,
 ) -> RecordBuf {
@@ -252,27 +310,32 @@ fn build_record(
         .set_name(name)
         .set_flags(flags)
         .set_sequence(Sequence::from(seq.as_slice()))
-        .set_quality_scores(QualityScores::from(quals))
-        .set_cigar(cigar.clone());
+        .set_quality_scores(QualityScores::from(quals));
+    let is_unmapped = flags.is_unmapped();
+    builder = if is_unmapped {
+        builder.set_mapping_quality(sam::alignment::record::MappingQuality::MIN)
+    } else {
+        builder.set_cigar(cigar.clone())
+    };
 
     // Set reference and position.
-    if let Some(idx) = contig_idx {
+    if let Some((idx, position)) = at {
         builder = builder.set_reference_sequence_id(idx);
-        if let Some(pos) = noodles::core::Position::new(truth.position as usize) {
-            builder = builder
-                .set_alignment_start(pos)
-                .set_mapping_quality(sam::alignment::record::MappingQuality::new(60).unwrap());
+        if let Some(pos) = noodles::core::Position::new(position as usize) {
+            builder = builder.set_alignment_start(pos);
+            if !is_unmapped {
+                builder = builder
+                    .set_mapping_quality(sam::alignment::record::MappingQuality::new(60).unwrap());
+            }
         }
     }
 
     // Set mate info for paired-end reads.
-    if let Some(idx) = mate_contig_idx {
+    if let Some((idx, mate_position)) = mate_at {
         builder = builder.set_mate_reference_sequence_id(idx);
-    }
-    if let Some(mate_pos) = mate_position
-        && let Some(pos) = noodles::core::Position::new(mate_pos as usize)
-    {
-        builder = builder.set_mate_alignment_start(pos);
+        if let Some(pos) = noodles::core::Position::new(mate_position as usize) {
+            builder = builder.set_mate_alignment_start(pos);
+        }
     }
 
     // Add standard RG tag plus custom tags: hp (haplotype index), ne
@@ -317,7 +380,7 @@ fn build_record(
         // XM:Z, YM:Z, NM:i, MD:Z (Bismark-style call tags) -- emitted
         // only when the simulator computed them (which it does when
         // both methylation chemistry and a golden BAM are requested).
-        if let Some(call) = mt.call_tags {
+        if let Some(call) = mt.call_tags.filter(|_| !is_unmapped) {
             // XM and YM are stored in genomic orientation alongside SEQ.
             let xm_str = std::str::from_utf8(&call.xm).expect("XM is ASCII");
             data.insert(DataTag::new(b'X', b'M'), DataValue::from(xm_str));
@@ -387,4 +450,61 @@ fn se_flags(truth: &TruthAlignment) -> Flags {
         flags |= Flags::REVERSE_COMPLEMENTED;
     }
     flags
+}
+
+#[cfg(test)]
+mod tests {
+    use noodles::sam::alignment::record::cigar::Op;
+
+    use super::*;
+
+    /// R1 and R2 flags of a proper pair on one contig.
+    fn proper_pair() -> (Flags, Flags) {
+        let both = Flags::SEGMENTED | Flags::PROPERLY_SEGMENTED;
+        (both | Flags::FIRST_SEGMENT, both | Flags::LAST_SEGMENT)
+    }
+
+    #[test]
+    fn test_mark_unaligned_mates_leaves_an_aligned_pair_alone() {
+        let (mut r1, mut r2) = proper_pair();
+        let (r1_before, r2_before) = (r1, r2);
+        mark_unaligned_mates(&mut r1, &mut r2, true, true);
+        assert_eq!((r1, r2), (r1_before, r2_before));
+    }
+
+    #[test]
+    fn test_mark_unaligned_mates_unaligned_r1() {
+        let (mut r1, mut r2) = proper_pair();
+        mark_unaligned_mates(&mut r1, &mut r2, false, true);
+        assert!(r1.is_unmapped() && !r1.is_mate_unmapped() && !r1.is_properly_segmented());
+        assert!(!r2.is_unmapped() && r2.is_mate_unmapped() && !r2.is_properly_segmented());
+    }
+
+    #[test]
+    fn test_mark_unaligned_mates_unaligned_r2() {
+        let (mut r1, mut r2) = proper_pair();
+        mark_unaligned_mates(&mut r1, &mut r2, true, false);
+        assert!(!r1.is_unmapped() && r1.is_mate_unmapped() && !r1.is_properly_segmented());
+        assert!(r2.is_unmapped() && !r2.is_mate_unmapped() && !r2.is_properly_segmented());
+    }
+
+    #[test]
+    fn test_mark_unaligned_mates_both_unaligned() {
+        let (mut r1, mut r2) = proper_pair();
+        mark_unaligned_mates(&mut r1, &mut r2, false, false);
+        for flags in [r1, r2] {
+            assert!(flags.is_unmapped() && flags.is_mate_unmapped());
+            assert!(!flags.is_properly_segmented());
+        }
+    }
+
+    #[test]
+    fn test_has_aligned_base() {
+        let cigar = |ops: &[(Kind, usize)]| {
+            Cigar::from(ops.iter().map(|&(k, n)| Op::new(k, n)).collect::<Vec<_>>())
+        };
+        assert!(has_aligned_base(&cigar(&[(Kind::Insertion, 2), (Kind::Match, 3)])));
+        assert!(!has_aligned_base(&cigar(&[(Kind::SoftClip, 2), (Kind::Insertion, 3)])));
+        assert!(!has_aligned_base(&cigar(&[])));
+    }
 }

@@ -619,11 +619,12 @@ pub fn read_bam_records(bam_path: &Path) -> Vec<RecordBuf> {
 /// `YM:Z` CpG call (`Z` methylated, `z` unmethylated) is placed on the
 /// reference via POS/CIGAR; a bottom-strand (`XG:GA`) call sits on the CpG's
 /// G, one base right of the site start. A fragment whose two mates both call
-/// a CpG counts once there, as MethylDackel counts it.
+/// a CpG counts once there, as MethylDackel counts it. Unmapped records are
+/// skipped.
 ///
 /// # Panics
-/// Panics if a record lacks `YM:Z`, `XG:Z` or a name, or if a pair's mates
-/// make different calls at a CpG -- appropriate for tests.
+/// Panics if a mapped record lacks `YM:Z`, `XG:Z` or a name, or if a pair's
+/// mates make different calls at a CpG -- appropriate for tests.
 pub fn golden_bam_cpg_calls(bam_path: &Path) -> HashMap<u32, (u32, u32)> {
     use noodles::sam::alignment::record::data::field::Tag;
     use noodles::sam::alignment::record_buf::data::field::Value;
@@ -637,6 +638,10 @@ pub fn golden_bam_cpg_calls(bam_path: &Path) -> HashMap<u32, (u32, u32)> {
     // (read name, CpG start) -> methylated; a pair's mates make the same call.
     let mut fragment_calls: HashMap<(Vec<u8>, u32), bool> = HashMap::new();
     for rec in read_bam_records(bam_path) {
+        // An unmapped read (one inside an insertion) makes no call.
+        if rec.flags().is_unmapped() {
+            continue;
+        }
         let ym = string_tag(&rec, Tag::new(b'Y', b'M'));
         let site_offset = u32::from(string_tag(&rec, Tag::new(b'X', b'G')) == b"GA");
         let name: Vec<u8> = rec.name().expect("read name").to_vec();
