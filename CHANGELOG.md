@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `simulate --read-length` accepts two values to give R1 and R2 different lengths (e.g. `--read-length 150 100`); a single value still sets both. Each read's error-rate ramp spans its own length, the number of pairs simulated for `--coverage` accounts for both lengths, and the golden BAM soft-clips each mate's own adapter run. Two values are rejected with `--single-end`. A single value, or two equal values, produces the same output and seed as before.
+- `eval-meth` scores a methylation caller's per-CpG bedGraph (MethylDackel
+  `extract --mergeContext`, plain or gzipped) against the truth bedGraph from
+  `simulate --cpg-truth-bedgraph`, or against the caller's own calls on the
+  golden BAM to isolate the aligner. It reports truth, caller, matched, missed
+  and spurious sites and calls, calls lost or gained at matched sites, the
+  methylation bias, and call-weighted per-site Pearson r and RMSE, all from
+  counts rather than the rounded rate.
 
 ### Changed
 

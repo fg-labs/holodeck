@@ -51,6 +51,7 @@ cargo build --release
 | `methylate` | Annotate a VCF with per-haplotype CpG methylation state |
 | `simulate` | Simulate sequencing reads from a reference (and optional methylation-annotated VCF) |
 | `eval` | Evaluate alignment accuracy of simulated reads against truth |
+| `eval-meth` | Evaluate a methylation caller's per-CpG calls against simulated truth |
 
 ## Quick Start
 
@@ -454,6 +455,44 @@ holodeck eval --mapped aligned.bam -o eval_results --wiggle 10
 | `-m, --mapped` | required | BAM file of mapped reads |
 | `-o, --output` | required | Output prefix (writes `.eval.txt`) |
 | `--wiggle` | 5 | Max distance (bp) for a correct mapping |
+
+## Eval-meth
+
+Score a methylation caller's per-CpG calls on aligned simulated reads against the truth bedGraph from `simulate --cpg-truth-bedgraph`. It reads only the caller's output, so it works for any aligner the caller can read.
+
+```bash
+MethylDackel extract --mergeContext -q 10 -o calls ref.fa aligned.sorted.bam
+holodeck eval-meth --calls calls_CpG.bedGraph --cpg-truth-bedgraph sim.cpg-truth.bedGraph -o eval_meth
+```
+
+**Key options:**
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--calls` | required | Caller's per-CpG bedGraph, one row per CpG (MethylDackel `extract --mergeContext`) |
+| `--cpg-truth-bedgraph` | required | Truth bedGraph: from `simulate --cpg-truth-bedgraph`, or a caller's merged calls on the golden BAM |
+| `--min-calls` | 1 | Minimum caller calls at a site for it to count toward `pearson_r` and `rmse` |
+| `-o, --output` | required | Output prefix (writes `.eval-meth.txt`) |
+
+Inputs are MethylDackel-format CpG bedGraphs, plain or gzipped, one row per CpG keyed at its top-strand C. A per-strand calls file (MethylDackel's default) is rejected; run `extract` with `--mergeContext`, or merge the file with `MethylDackel mergeContext`. Scores use the methylated and unmethylated counts, not the rounded rate.
+
+`<prefix>.eval-meth.txt` has a header and one row:
+
+| Column | Description |
+|--------|-------------|
+| `truth_sites`, `truth_calls` | Truth CpGs and their calls |
+| `caller_sites`, `caller_calls` | CpGs the caller reported and their calls |
+| `matched_sites`, `matched_calls` | Caller CpGs at a truth CpG, and the caller's calls there |
+| `lost_calls`, `extra_calls` | Net per matched site: truth calls the caller lacks (reads filtered or misplaced away) and caller calls beyond the truth's (reads misplaced onto a covered CpG); a site that loses and gains the same number of reads counts in neither |
+| `missed_sites`, `missed_calls` | Truth CpGs the caller did not report, and their truth calls |
+| `spurious_sites`, `spurious_calls` | Caller CpGs at no truth CpG (including a contig named differently in the two files), and their calls; in a CpG-dense genome a misplaced read usually lands on a covered CpG, so look at `extra_calls` too |
+| `matched_methylated_calls`, `expected_methylated_calls` | Methylated caller calls at matched sites, and the number the truth levels predict for the same calls |
+| `bias` | `(matched_methylated_calls - expected_methylated_calls) / matched_calls`: the fraction of calls over-called as methylated |
+| `scored_sites`, `pearson_r`, `rmse` | Caller level against truth level, weighted by caller calls, over matched sites with at least `--min-calls` calls |
+
+The counts and `bias` are the primary result. `pearson_r` and `rmse` also move with depth, since a site's caller level is coarse when it has few calls, so they are not comparable between runs that keep different numbers of reads, such as runs at different MethylDackel `-q`.
+
+The truth reflects the simulated biology, so sequencing errors and incomplete conversion move the scores before alignment does. To measure the aligner alone, run the caller on the golden BAM and pass its calls as `--cpg-truth-bedgraph`. With no sequencing errors, full conversion and no variant at a CpG, MethylDackel on the golden BAM matches the simulated truth exactly. At a variant the truth follows the golden BAM's `YM:Z`, which can differ from what MethylDackel reads off the bases. Under `--methylation-mode taps` the chemistry converts methylated rather than unmethylated cytosines, so MethylDackel's calls are inverted; this scores em-seq and bisulfite runs.
 
 ## Features
 

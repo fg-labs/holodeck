@@ -458,6 +458,12 @@ pub fn run_eval(args: &[&str]) -> (bool, String, String) {
     run_holodeck(args)
 }
 
+/// Run `holodeck eval-meth` with the given arguments (including the
+/// subcommand name).
+pub fn run_eval_meth(args: &[&str]) -> (bool, String, String) {
+    run_holodeck(args)
+}
+
 /// Run the holodeck binary with arbitrary arguments.
 fn run_holodeck(args: &[&str]) -> (bool, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_holodeck"))

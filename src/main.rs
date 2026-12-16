@@ -11,6 +11,7 @@ use clap::builder::styling::{AnsiColor, Effects, Styles};
 use env_logger::Env;
 use holodeck_lib::commands::command::Command;
 use holodeck_lib::commands::eval::Eval;
+use holodeck_lib::commands::eval_meth::EvalMeth;
 use holodeck_lib::commands::methylate::Methylate;
 use holodeck_lib::commands::mutate::Mutate;
 use holodeck_lib::commands::simulate::Simulate;
@@ -55,6 +56,7 @@ enum Subcommand {
     Mutate(Mutate),
     Methylate(Methylate),
     Eval(Eval),
+    EvalMeth(EvalMeth),
 }
 
 impl Command for Subcommand {
@@ -64,6 +66,7 @@ impl Command for Subcommand {
             Subcommand::Mutate(c) => c.execute(),
             Subcommand::Methylate(c) => c.execute(),
             Subcommand::Eval(c) => c.execute(),
+            Subcommand::EvalMeth(c) => c.execute(),
         }
     }
 }
