@@ -102,7 +102,7 @@ pub fn parse_variants_by_contig(
             .alternate_bases()
             .iter()
             .filter_map(Result::ok)
-            .map(|a| a.as_bytes().to_vec())
+            .map(|a| a.unwrap_or(".").as_bytes().to_vec())
             .collect();
 
         // Parse genotype for the selected sample.
@@ -416,6 +416,23 @@ chr2\t20\t.\tA\tG\t.\t.\t.\tGT\t0|1
 
         // Diploid sample → ploidy 2 (resolved from the GTs).
         assert_eq!(parsed.sample_ploidy, 2);
+    }
+
+    /// A `.` in the ALT column must keep its place in the list, since the
+    /// genotype refers to alleles by their position.
+    #[test]
+    fn parse_variants_by_contig_keeps_missing_alt_alleles_in_place() {
+        let vcf = "\
+##fileformat=VCFv4.4
+##contig=<ID=chr1,length=100>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE
+chr1\t10\t.\tA\t.,T\t.\t.\t.\tGT\t0|2
+";
+        let f = write_temp_vcf(vcf);
+        let dict = dict_for(&[("chr1", 100)]);
+        let parsed = parse_variants_by_contig(f.path(), None, &dict).unwrap();
+        assert_eq!(parsed.by_contig["chr1"][0].alt_alleles, [b".".to_vec(), b"T".to_vec()]);
     }
 
     /// A VCF with no alt-bearing records on a given contig must produce no
