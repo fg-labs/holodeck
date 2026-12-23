@@ -20,8 +20,8 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive", "wrap_help", "unicode"] }
 enum_dispatch = "0.3"
-noodles = { version = "0.109", features = ["bam", "fasta", "sam", "bgzf", "core", "vcf"] }
-noodles-bgzf = { version = "0.46", features = ["libdeflate"] }
+noodles = { version = "0.122", features = ["bam", "fasta", "sam", "bgzf", "core", "vcf"] }
+noodles-bgzf = { version = "0.55", features = ["libdeflate"] }
 coitrees = "0.4"
 anyhow = "1"
 thiserror = "2"

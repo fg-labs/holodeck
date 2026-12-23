@@ -121,7 +121,7 @@ impl TestEnv {
 
         for v in variants {
             let alt = AlternateBases::from(
-                v.alt_alleles.iter().map(|a| String::from(*a)).collect::<Vec<_>>(),
+                v.alt_alleles.iter().map(|a| Some(String::from(*a))).collect::<Vec<_>>(),
             );
 
             let genotype: vcf::variant::record_buf::samples::sample::value::Genotype =
@@ -320,7 +320,9 @@ pub fn pileup_bases(bam_path: &Path) -> Vec<Vec<PileupColumn>> {
     }
 
     // ── 4. Build and write BAI ───────────────────────────────────────────────
-    let index = bam::fs::index(&sorted_bam_path).unwrap();
+    let bam::Index::Bai(index) = bam::fs::index(&sorted_bam_path).unwrap() else {
+        panic!("expected a BAI index");
+    };
     let bai_path = {
         let mut p = sorted_bam_path.as_os_str().to_owned();
         p.push(".bai");
@@ -530,7 +532,8 @@ pub fn read_vcf_records(path: &Path) -> Vec<ParsedVcfRecord> {
         let chrom = record.reference_sequence_name().to_string();
         let pos = record.variant_start().unwrap().get();
         let ref_allele = record.reference_bases().to_string();
-        let alt_alleles: Vec<String> = record.alternate_bases().as_ref().to_vec();
+        let alt_alleles: Vec<String> =
+            record.alternate_bases().as_ref().iter().map(|a| a.clone().unwrap()).collect();
 
         // Extract GT from first sample.
         let samples = record.samples();
